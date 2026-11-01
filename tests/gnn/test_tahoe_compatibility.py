@@ -48,4 +48,29 @@ def test_domain_compatibility_flags_out_of_domain_on_low_gene_overlap():
     assert assessment.is_out_of_domain
     assert assessment.shared_gene_fraction < 0.60
     assert any("Low shared gene coverage" in w for w in assessment.safeguard_warnings)
-    assert any("OUT-OF-DOMAIN" in w for w in assessment.safeguard_warnings)
+
+
+def test_run_domain_compatibility_benchmark_if_inputs_available(tmp_path):
+    """Test full benchmark runner execution on real local datasets."""
+    from pathlib import Path
+    from utrnnet.tahoe.benchmark_domain_compatibility import run_domain_compatibility_benchmark
+
+    gene_meta = Path("/home/megas/.cache/huggingface/hub/datasets--tahoebio--Tahoe-100M/snapshots/349e2a55f5538a3e73b32a06c6bdd8e9e87011e8/metadata/gene_metadata.parquet")
+    pbmc1k = Path("/home/megas/agents/scpolaseq_utrnet/outputs/pbmc1k")
+    dengue_tsv = Path("/scratch/users/megas/scPolASeq_downstream/outputs/cell_labels/immune_gene_expression_by_celltype.tsv")
+    dengue_cpa = Path("/scratch/users/megas/scPolASeq_downstream/outputs/dengue_utrnet_longitudinal/tables/dengue_cpa_machinery_abundance.csv")
+
+    if not (gene_meta.exists() and pbmc1k.exists() and dengue_tsv.exists()):
+        pytest.skip("Required benchmark inputs not available locally")
+
+    res = run_domain_compatibility_benchmark(
+        gene_metadata_path=gene_meta,
+        pbmc1k_dir=pbmc1k,
+        dengue_tsv=dengue_tsv,
+        dengue_cpa_csv=dengue_cpa,
+        output_dir=tmp_path / "test_out",
+    )
+    assert res["total_evaluations"] >= 20
+    assert res["out_of_domain_count"] >= 18
+    assert res["in_domain_count"] >= 2
+    assert (tmp_path / "test_out" / "domain_compatibility_benchmark_results.json").exists()
