@@ -1,4 +1,12 @@
 """Data contracts and schema validation for UTRNNet (`cell-regulatory-state/v0.1`, `utrnet-graph/v0.1`, and `dengue-paired-longitudinal/v0.1`)."""
+from .apa_metrics import (
+    APA_METRIC_REGISTRY,
+    APAMetricDefinition,
+    compute_fixed_basis_genomic_magnetization,
+    compute_rank_shortening_index,
+    compute_strand_ordered_pas,
+    validate_apa_metric_semantics,
+)
 from .dengue_longitudinal import (
     CANONICAL_DENGUE_CONDITIONS,
     DENGUE_CONTRACT_VERSION,
@@ -7,6 +15,17 @@ from .dengue_longitudinal import (
     DengueSampleStateRecord,
     build_and_validate_dengue_contrast,
     validate_dengue_longitudinal_cohort,
+)
+from .multimodal import (
+    MULTIMODAL_SCHEMA_VERSION,
+    BiologicalContext,
+    FunctionalProgram,
+    ModalityPayload,
+    MultimodalRegulatoryState,
+    ObservationUnit,
+    PerturbationSpec,
+    from_cell_regulatory_state_v0_1,
+    validate_multimodal_regulatory_state,
 )
 from .schema import (
     AMBIGUITY_STATUS_TO_CODE,
@@ -39,6 +58,9 @@ from .utrnet_graph_v0_1 import (
 
 __all__ = [
     "AMBIGUITY_STATUS_TO_CODE",
+    "APAMetricDefinition",
+    "APA_METRIC_REGISTRY",
+    "BiologicalContext",
     "CANONICAL_DENGUE_CONDITIONS",
     "CANONICAL_EDGE_TYPES",
     "CODE_TO_AMBIGUITY_STATUS",
@@ -50,10 +72,16 @@ __all__ = [
     "EDGE_FEATURE_SCHEMAS",
     "EVIDENCE_TIER_FACTORS",
     "EVIDENCE_TIER_TO_ID",
+    "FunctionalProgram",
     "ID_TO_EVIDENCE_TIER",
+    "MULTIMODAL_SCHEMA_VERSION",
+    "ModalityPayload",
+    "MultimodalRegulatoryState",
     "NODE_FEATURE_SCHEMAS",
     "NODE_TYPES",
     "OPTIONAL_UPSTREAM_TABLES",
+    "ObservationUnit",
+    "PerturbationSpec",
     "REQUIRED_UPSTREAM_TABLES",
     "SCHEMA_VERSION",
     "SPAN_STATUS_TO_CODE",
@@ -64,7 +92,13 @@ __all__ = [
     "UpstreamValidationReport",
     "ValidationReport",
     "build_and_validate_dengue_contrast",
+    "compute_fixed_basis_genomic_magnetization",
+    "compute_rank_shortening_index",
+    "compute_strand_ordered_pas",
+    "from_cell_regulatory_state_v0_1",
+    "validate_apa_metric_semantics",
     "validate_cell_regulatory_state",
+    "validate_multimodal_regulatory_state",
     "validate_dengue_longitudinal_cohort",
     "validate_utrnet_graphml",
     "validate_utrnet_upstream_directory",
