@@ -82,7 +82,10 @@ class TypedHeteroMessagePassingLayer(nn.Module):
             if src_t not in z_dict or dst_t not in z_dict:
                 continue
             estore = data[etype]
-            if getattr(estore, "edge_category", None) not in self.allowed_edge_categories:
+            cat = getattr(estore, "edge_category", None)
+            if isinstance(cat, (list, tuple)) and cat:
+                cat = cat[0]
+            if cat not in self.allowed_edge_categories:
                 continue
             ei = estore.edge_index
             if ei.numel() == 0 or z_dict[src_t].shape[0] == 0 or z_dict[dst_t].shape[0] == 0:
@@ -95,7 +98,6 @@ class TypedHeteroMessagePassingLayer(nn.Module):
             if not self.use_evidence_tiers:
                 # Ablation mode: replace evidence_factor column with uniform 1.0 and zero evidence embedding
                 ea_clean = ea_clean.clone()
-                cat = getattr(estore, "edge_category", "")
                 if cat in EDGE_FEATURE_SCHEMAS and "evidence_factor" in EDGE_FEATURE_SCHEMAS[cat]:
                     ev_col = EDGE_FEATURE_SCHEMAS[cat].index("evidence_factor")
                     ea_clean[:, ev_col] = 1.0

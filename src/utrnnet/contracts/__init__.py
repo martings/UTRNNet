@@ -16,6 +16,17 @@ from .dengue_longitudinal import (
     build_and_validate_dengue_contrast,
     validate_dengue_longitudinal_cohort,
 )
+from .mammary_longitudinal import (
+    CANONICAL_MAMMARY_STATES,
+    CANONICAL_MAMMARY_TRANSITIONS,
+    MAMMARY_CONTRACT_VERSION,
+    SCAPTURE_PAS_EVIDENCE_MAP,
+    MammaryClusterStateRecord,
+    MammaryContractValidationReport,
+    MammaryTransitionSpec,
+    resolve_multimodal_pas_tier,
+    validate_mammary_longitudinal_cohort,
+)
 from .multimodal import (
     MULTIMODAL_SCHEMA_VERSION,
     BiologicalContext,
@@ -68,6 +79,15 @@ __all__ = [
     "DengueContractValidationReport",
     "DengueContrastPairSpec",
     "DengueSampleStateRecord",
+    "CANONICAL_MAMMARY_STATES",
+    "CANONICAL_MAMMARY_TRANSITIONS",
+    "MAMMARY_CONTRACT_VERSION",
+    "SCAPTURE_PAS_EVIDENCE_MAP",
+    "MammaryClusterStateRecord",
+    "MammaryContractValidationReport",
+    "MammaryTransitionSpec",
+    "resolve_multimodal_pas_tier",
+    "validate_mammary_longitudinal_cohort",
     "EDGE_CATEGORIES",
     "EDGE_FEATURE_SCHEMAS",
     "EVIDENCE_TIER_FACTORS",
