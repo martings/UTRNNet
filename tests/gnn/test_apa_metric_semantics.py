@@ -7,6 +7,7 @@ from utrnnet.contracts.apa_metrics import (
     APA_METRIC_REGISTRY,
     compute_fixed_basis_genomic_magnetization,
     compute_rank_shortening_index,
+    compute_shortening_index_contrast,
     compute_strand_ordered_pas,
     validate_apa_metric_semantics,
 )
@@ -106,6 +107,14 @@ def test_contrast_direction_a_minus_b():
     assert delta_si > 0
 
 
+def test_shortening_index_is_proximal_distal_log_ratio_contrast():
+    si = compute_shortening_index_contrast(0.8, 0.2, 0.2, 0.8)
+    assert si == pytest.approx(4.0)
+    assert compute_shortening_index_contrast(0.2, 0.8, 0.8, 0.2) == pytest.approx(-4.0)
+    assert APA_METRIC_REGISTRY["shortening_index"].basis == "single_site_fraction"
+    assert APA_METRIC_REGISTRY["rank_weighted_pas_usage_index"].basis == "rank_order"
+
+
 def test_genomic_magnetization_mathematically_distinct_from_rank_si():
     # In rank-based SI, PAS rank is uniformly spaced: 0, 0.5, 1.0.
     # But physically in the genome, site 2 might be at coord 1050 (almost identical to site 1 at 1000),
@@ -119,31 +128,31 @@ def test_genomic_magnetization_mathematically_distinct_from_rank_si():
     si = compute_rank_shortening_index(pas_clustered, strand="+")
     assert abs(si - 0.50) < 1e-4
 
-    # Fixed-basis genomic magnetization:
+    # Fixed-basis genomic coordinate offset:
     # span is 1000 to 5000 (span = 4000)
     # site 2 is at (1050 - 1000) / 4000 = 50 / 4000 = 0.0125
-    # d_genomic = 2 * 0.0125 - 1 = -0.975 (strongly proximal!)
+    # The fixed proximal reference is x0=0, so the offset is 0.0125.
     m_gen = compute_fixed_basis_genomic_magnetization(
         pas_clustered, strand="+", ref_min_genomic=1000, ref_max_genomic=5000
     )
-    assert abs(m_gen - (-0.975)) < 1e-4
+    assert abs(m_gen - 0.0125) < 1e-4
     # Confirms that rank SI and genomic magnetization are mathematically distinct!
     assert si != m_gen
 
 
 def test_validation_gate_rejects_orientation_mismatch_and_unregistered_metric():
-    # shortening_index has orientation "distal_high_proximal_low"
-    assert validate_apa_metric_semantics("shortening_index", 0.45)
+    # The contrast SI is unbounded, positive for relative proximal usage.
+    assert validate_apa_metric_semantics("shortening_index", 4.0)
 
-    # Attempting to treat shortening_index as proximal_high_distal_low must be rejected
+    # Attempting to treat shortening_index as distal_high_proximal_low must be rejected
     with pytest.raises(ValueError, match="orientation"):
         validate_apa_metric_semantics(
-            "shortening_index", 0.45, expected_orientation="proximal_high_distal_low"
+            "shortening_index", 0.45, expected_orientation="distal_high_proximal_low"
         )
 
-    # Out of range values rejected
+    # Rank-weighted usage remains bounded and separately named.
     with pytest.raises(ValueError, match="theoretical bounds"):
-        validate_apa_metric_semantics("shortening_index", 1.5)
+        validate_apa_metric_semantics("rank_weighted_pas_usage_index", 1.5)
 
     # Unregistered metric rejected unless explicitly allowed
     with pytest.raises(KeyError, match="Unrecognized APA metric"):

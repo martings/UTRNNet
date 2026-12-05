@@ -6,9 +6,9 @@ naming collisions between rank-based Shortening Index (SI), fixed-basis genomic
 magnetization, and proximal PAS fractions.
 
 References:
-    - Fabrizio Corzini Master's Thesis (2024): Multisite Shortening Index:
-      SI = \\sum_{i=1}^N p_i \\frac{i - 1}{N - 1}, where i=1 is proximal (SI=0) and i=N is distal (SI=1).
-    - scPolASeq_downstream/apa.py: Rank-based SI, genomic magnetization, and entropy.
+    - Issue #2: SI is the log2 fold change of proximal-to-distal usage ratios
+      between target and reference states.
+    - scPolASeq_downstream/apa.py: Rank-weighted PAS usage index and entropy.
 """
 from __future__ import annotations
 
@@ -52,24 +52,35 @@ class APAMetricDefinition:
 APA_METRIC_REGISTRY: dict[str, APAMetricDefinition] = {
     "shortening_index": APAMetricDefinition(
         metric_name="shortening_index",
+        version="utrnet_issue_2_contrast_v1.0",
+        formula_latex=r"SI = \log_2\left(\frac{(p_{prox,target}+\epsilon)/(p_{dist,target}+\epsilon)}{(p_{prox,ref}+\epsilon)/(p_{dist,ref}+\epsilon)}\right)",
+        orientation="proximal_high_distal_low",
+        basis="single_site_fraction",
+        range_min=float("-inf"),
+        range_max=float("inf"),
+        strand_aware=True,
+        description=(
+            "Log2 fold change in proximal-to-distal usage ratio between target and reference states. "
+            "Positive values indicate relative shortening; negative values indicate relative lengthening."
+        ),
+        contrast_interpretation=(
+            "Positive SI indicates a higher proximal-to-distal usage ratio in the target state than "
+            "the reference state; negative SI indicates a lower ratio."
+        ),
+        provenance="UTRNNet Issue #2 contract",
+    ),
+    "rank_weighted_pas_usage_index": APAMetricDefinition(
+        metric_name="rank_weighted_pas_usage_index",
         version="scpolaseq_downstream_apa_v1.0",
-        formula_latex=r"SI = \sum_{i=1}^N p_i \frac{i - 1}{N - 1}",
+        formula_latex=r"R = \sum_{i=1}^N p_i \frac{i - 1}{N - 1}",
         orientation="distal_high_proximal_low",
         basis="rank_order",
         range_min=0.0,
         range_max=1.0,
         strand_aware=True,
-        description=(
-            "Rank-weighted distal usage index. PAS are ordered from proximal (i=1) to distal (i=N). "
-            "Values near 0 indicate predominant proximal PAS usage (shorter 3'UTRs). "
-            "Values near 1 indicate predominant distal PAS usage (longer 3'UTRs)."
-        ),
-        contrast_interpretation=(
-            "Delta SI = SI_A - SI_B. A positive Delta SI indicates relatively more distal usage "
-            "(lengthening) in condition A compared to B; a negative Delta SI indicates relatively "
-            "more proximal usage (shortening) in condition A compared to B."
-        ),
-        provenance="scPolASeq_downstream/src/scpolaseq_downstream/apa.py; Corzini Thesis (2024)",
+        description="Rank-weighted PAS usage index with proximal-to-distal ranks scaled to [0, 1].",
+        contrast_interpretation="A higher value indicates relatively more distal PAS usage.",
+        provenance="scPolASeq_downstream/src/scpolaseq_downstream/apa.py",
     ),
     "proximal_pas_fraction": APAMetricDefinition(
         metric_name="proximal_pas_fraction",
@@ -92,22 +103,21 @@ APA_METRIC_REGISTRY: dict[str, APAMetricDefinition] = {
     ),
     "magnetization_genomic": APAMetricDefinition(
         metric_name="magnetization_genomic",
-        version="scpolaseq_downstream_apa_v1.0",
-        formula_latex=r"M_{genomic} = \sum_i p_i (2 x_i^{genomic} - 1)",
-        orientation="symmetric_bipolar",
+        version="utrnet_issue_2_genomic_offset_v1.0",
+        formula_latex=r"M_{genomic} = \sum_i p_i (x_i^{genomic} - x_0)",
+        orientation="distal_high_proximal_low",
         basis="genomic_distance",
-        range_min=-1.0,
+        range_min=0.0,
         range_max=1.0,
         strand_aware=True,
         description=(
-            "Fixed-basis genomic magnetization. Each site is placed at fractional genomic position "
-            "x_i in [0, 1] across the gene's global coordinate span, mapped to spin d_i = 2*x_i - 1. "
-            "Values near -1 indicate proximal usage; values near +1 indicate distal usage."
+            "Usage-weighted genomic coordinate offset from the fixed proximal reference basis x_0. "
+            "Coordinates are strand-oriented and normalized over the supplied fixed genomic span."
         ),
         contrast_interpretation=(
-            "Delta M = M_A - M_B. Positive Delta M indicates a shift toward distal genomic coordinates in A."
+            "Larger values indicate usage farther from the fixed proximal reference coordinate."
         ),
-        provenance="scPolASeq_downstream/src/scpolaseq_downstream/apa.py",
+        provenance="UTRNNet Issue #2 contract",
     ),
     "magnetization_rank": APAMetricDefinition(
         metric_name="magnetization_rank",
@@ -173,7 +183,7 @@ def compute_rank_shortening_index(
     pas_records: list[dict[str, Any]],
     strand: str,
 ) -> float:
-    """Compute canonical multisite Shortening Index (SI).
+    """Compute the rank-weighted PAS usage index (not the Issue #2 SI contrast).
 
     SI = sum_i [p_i * (i - 1) / (N - 1)]
     Proximal site has rank 0 -> weight 0.0.
@@ -202,16 +212,35 @@ def compute_rank_shortening_index(
     return float(np.round(si_sum, 5))
 
 
+def compute_shortening_index_contrast(
+    target_proximal: float,
+    target_distal: float,
+    reference_proximal: float,
+    reference_distal: float,
+    *,
+    pseudocount: float = 1e-8,
+) -> float:
+    """Compute the Issue #2 log2 fold change of proximal-to-distal usage ratios."""
+    if not np.isfinite(pseudocount) or pseudocount <= 0:
+        raise ValueError("pseudocount must be finite and > 0")
+    values = (target_proximal, target_distal, reference_proximal, reference_distal)
+    if any(not np.isfinite(v) or v < 0 for v in values):
+        raise ValueError("PAS usage values must be finite and non-negative")
+    target_ratio = (target_proximal + pseudocount) / (target_distal + pseudocount)
+    reference_ratio = (reference_proximal + pseudocount) / (reference_distal + pseudocount)
+    return float(np.log2(target_ratio / reference_ratio))
+
+
 def compute_fixed_basis_genomic_magnetization(
     pas_records: list[dict[str, Any]],
     strand: str,
     ref_min_genomic: float,
     ref_max_genomic: float,
 ) -> float:
-    """Compute Fixed-Basis Genomic Magnetization (M_genomic).
+    """Compute fixed-basis genomic coordinate offset (M_genomic).
 
-    M_genomic = sum_i [p_i * (2 * x_i^{genomic} - 1)]
-    where x_i^{genomic} = (order_coord - ref_min) / (ref_max - ref_min) in [0, 1].
+    M_genomic = sum_i [p_i * (x_i^{genomic} - x_0)], where the supplied
+    reference span is strand-oriented and x_0 is its proximal coordinate.
 
     Returns float in [-1.0, 1.0].
     """
@@ -226,7 +255,7 @@ def compute_fixed_basis_genomic_magnetization(
     if total_umi <= 0.0:
         raise ValueError("Total UMI count or proportion sum must be > 0")
 
-    # Reference coordinate bounds in strand-oriented space
+    # Reference coordinate bounds in strand-oriented space; x_0 is proximal.
     if strand == "+":
         ref_start = ref_min_genomic
         ref_span = ref_max_genomic - ref_min_genomic
@@ -238,14 +267,16 @@ def compute_fixed_basis_genomic_magnetization(
     m_sum = 0.0
     for p in ordered:
         coord = float(p["start_coord"])
+        if coord < ref_min_genomic or coord > ref_max_genomic:
+            raise ValueError(f"PAS coordinate {coord} lies outside the fixed reference span")
         order_coord = coord if strand == "+" else -coord
         val = float(p.get("umi_sum", p.get("pas_proportion", 0.0)))
         p_i = val / total_umi
         if ref_span == 0.0:
-            x_gen = 0.5
+            x_gen = 0.0
         else:
             x_gen = (order_coord - ref_start) / ref_span
-        d_gen = 2.0 * x_gen - 1.0
+        d_gen = x_gen
         m_sum += p_i * d_gen
 
     return float(np.round(m_sum, 5))

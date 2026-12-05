@@ -124,8 +124,8 @@ class PerturbationConditionedHead(nn.Module):
     """Scaffold head for predicting post-perturbation transcriptomic/APA state deltas from regulator perturbations.
 
     Supports biophysically guided perturbation vectors via `data['regulator'].intrinsic_vector`
-    (decay_rate, expression_effect, apa_distal_shift, ipa_suppression, translation_rate) to guarantee
-    mechanistic sign agreement and generalizability across tissue transfers.
+    (decay_rate, expression_effect, distal_pas, proximal_pas, ipa_suppression) to bias
+    predicted responses toward the corresponding mechanisms.
     """
 
     def __init__(self, hidden_channels: int = 64) -> None:
@@ -169,6 +169,8 @@ class PerturbationConditionedHead(nn.Module):
         )
         if has_intrinsic:
             iv = data["regulator"].intrinsic_vector.to(z_reg.device)
+            if iv.ndim != 2 or iv.size(1) < 5:
+                raise ValueError("regulator.intrinsic_vector must contain five prior components")
             # Directed biophysical perturbation vector: pert_scalar * intrinsic_vector
             # e.g., knockdown (-1.0) of stabilizer (expr=+0.90) yields -0.90
             # e.g., knockdown (-1.0) of decay factor (expr=-0.90) yields +0.90
@@ -208,12 +210,87 @@ class PerturbationConditionedHead(nn.Module):
 
         # Direct biophysical prior residual coupling:
         if has_intrinsic:
-            # Component 1 (expression_effect) directly biases gene expression delta (feature col 0)
+            if pred_delta_gene.size(1) < 1 or pred_delta_iso.size(1) < 3:
+                raise ValueError("gene and isoform delta heads lack the required output features")
+            gene_prior_effect = torch.zeros_like(pred_delta_gene[:, 0])
+            if etype_rg in data.edge_types and data[etype_rg].edge_index.numel() > 0:
+                ei = data[etype_rg].edge_index
+                expression_delta = pert_scalar.squeeze(-1) * iv[:, 1]
+                gene_prior_effect.index_add_(0, ei[1], expression_delta[ei[0]])
             pred_delta_gene = pred_delta_gene.clone()
-            pred_delta_gene[:, 0] = pred_delta_gene[:, 0] + gene_ctx[:, 1]
-            # Component 2 (apa_distal_shift) directly biases isoform usage delta (feature col 2)
+            pred_delta_gene[:, 0] = pred_delta_gene[:, 0] + gene_prior_effect
+            # Project the PAS-specific intrinsic component onto the corresponding isoform.
+            iso_prior_effect = torch.zeros_like(pred_delta_iso[:, 2])
+            if (
+                etype_rb in data.edge_types
+                and etype_ri in data.edge_types
+                and ("utr_isoform", "rev_defines_isoform", "pas") in data.edge_types
+                and data[etype_rb].edge_index.numel() > 0
+                and data[etype_ri].edge_index.numel() > 0
+            ):
+                iso_pas_edge = data[("utr_isoform", "rev_defines_isoform", "pas")].edge_index
+                iso_to_pas = torch.full(
+                    (z_iso.size(0),), -1, dtype=torch.long, device=z_iso.device
+                )
+                if iso_pas_edge.numel() > 0:
+                    iso_to_pas[iso_pas_edge[0]] = iso_pas_edge[1]
+
+                pas_ids = getattr(data["pas"], "node_ids", [])
+                if pas_ids and isinstance(pas_ids[0], (list, tuple)):
+                    pas_ids = [item for group in pas_ids for item in group]
+                pas_classes = getattr(data["pas"], "pas_site_class", None)
+                pas_coords = data["pas"].x[:, 0] if "x" in data["pas"] else None
+                iso_component = torch.full(
+                    (z_iso.size(0),), 2, dtype=torch.long, device=z_iso.device
+                )
+                iso_sign = torch.ones_like(iso_component, dtype=iv.dtype)
+                for iso_idx, pas_idx in enumerate(iso_to_pas.tolist()):
+                    if pas_idx < 0:
+                        continue
+                    pas_id = str(pas_ids[pas_idx]) if pas_idx < len(pas_ids) else ""
+                    if pas_classes is not None:
+                        pas_class = int(pas_classes[pas_idx].item())
+                    elif "intronic" in pas_id:
+                        pas_class = 2
+                    elif "proximal" in pas_id:
+                        pas_class = 0
+                    elif "distal" in pas_id:
+                        pas_class = 1
+                    else:
+                        pas_class = 3
+                    if pas_class == 2:
+                        iso_component[iso_idx] = 4
+                        iso_sign[iso_idx] = -1.0
+                    elif pas_class == 0:
+                        iso_component[iso_idx] = 3
+                    elif pas_class == 1:
+                        iso_component[iso_idx] = 2
+                    elif pas_coords is not None and pas_coords[pas_idx] < 0.5:
+                        iso_component[iso_idx] = 3
+
+                region_to_iso = data[etype_ri].edge_index
+                region_component = torch.full(
+                    (z_dict["regulatory_region"].size(0),),
+                    2,
+                    dtype=torch.long,
+                    device=z_iso.device,
+                )
+                region_sign = torch.ones_like(region_component, dtype=iv.dtype)
+                if region_to_iso.numel() > 0:
+                    region_component[region_to_iso[0]] = iso_component[region_to_iso[1]]
+                    region_sign[region_to_iso[0]] = iso_sign[region_to_iso[1]]
+                intrinsic_response = pert_scalar.squeeze(-1).unsqueeze(1) * iv
+                ei_rb = data[etype_rb].edge_index
+                region_prior = torch.zeros_like(region_sign)
+                region_prior.index_add_(
+                    0,
+                    ei_rb[1],
+                    intrinsic_response[ei_rb[0], region_component[ei_rb[1]]]
+                    * region_sign[ei_rb[1]],
+                )
+                iso_prior_effect.index_add_(0, region_to_iso[1], region_prior[region_to_iso[0]])
             pred_delta_iso = pred_delta_iso.clone()
-            pred_delta_iso[:, 2] = pred_delta_iso[:, 2] + iso_ctx[:, 2]
+            pred_delta_iso[:, 2] = pred_delta_iso[:, 2] + iso_prior_effect
 
         return {
             "gene": pred_delta_gene,

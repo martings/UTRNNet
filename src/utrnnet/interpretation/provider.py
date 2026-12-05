@@ -80,7 +80,7 @@ def _classify_direction(
     delta: float | None,
     *,
     is_missing: bool = False,
-    eps: float = 1e-4,
+    eps: float = 1e-3,
 ) -> ChangeDirection:
     if is_missing:
         return "missing_measurement"

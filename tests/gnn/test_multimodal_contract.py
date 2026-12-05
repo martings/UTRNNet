@@ -130,7 +130,7 @@ def test_non_immune_cancer_perturbation_multimodal_state():
         },
         perturbation=perturbation,
         functional_programs=[kras_program],
-        declared_missing_modalities=["apa_usage", "pas_proportion"],
+        declared_missing_modalities=["apa_usage"],
     )
 
     assert state.context.cell_line == "LoVo"
@@ -161,3 +161,19 @@ def test_validator_rejects_declared_missing_modality_with_false_mask():
 
     with pytest.raises(ValueError, match="declared in missing_modalities but contains non-missing values"):
         validate_multimodal_regulatory_state(state, raise_on_error=True)
+
+
+def test_validator_rejects_unknown_modalities_and_payload_key_mismatch():
+    payload = ModalityPayload(
+        modality_type="gene_expression",
+        entity_ids=["gene_1"],
+        feature_names=["log1p_cpm"],
+        values=np.array([[1.0]], dtype=np.float32),
+        missing_mask=np.array([[False]], dtype=bool),
+    )
+    state = MultimodalRegulatoryState(
+        modalities={"pas_proportion": payload},
+        declared_missing_modalities=["pas_proportion"],
+    )
+    with pytest.raises(ValueError, match="Unknown modality declaration"):
+        validate_multimodal_regulatory_state(state)

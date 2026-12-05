@@ -31,6 +31,14 @@ ModalityType = Literal[
     "protein_abundance",
     "functional_pathways",
 ]
+MODALITY_TYPES = frozenset({
+    "gene_expression",
+    "apa_usage",
+    "isoform_usage",
+    "chromatin_accessibility",
+    "protein_abundance",
+    "functional_pathways",
+})
 
 PerturbationTargetType = Literal[
     "small_molecule",
@@ -162,12 +170,22 @@ def validate_multimodal_regulatory_state(
         errors.append(f"Invalid schema_version {state.schema_version!r}, expected {MULTIMODAL_SCHEMA_VERSION!r}")
 
     for m_name, payload in state.modalities.items():
+        if m_name not in MODALITY_TYPES:
+            errors.append(f"Unknown modality declaration {m_name!r}")
+        if payload.modality_type != m_name:
+            errors.append(
+                f"Modality key {m_name!r} does not match payload modality_type {payload.modality_type!r}"
+            )
         if m_name in state.declared_missing_modalities:
             # If declared missing, missing_mask should be all True or payload should have neutral fill
             if not bool(np.all(payload.missing_mask)):
                 errors.append(
                     f"Modality {m_name!r} is declared in missing_modalities but contains non-missing values"
                 )
+
+    for m_name in state.declared_missing_modalities:
+        if m_name not in MODALITY_TYPES:
+            errors.append(f"Unknown declared missing modality {m_name!r}")
 
     # Validate perturbation matching
     if state.perturbation is not None:

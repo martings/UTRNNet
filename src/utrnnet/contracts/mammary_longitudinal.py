@@ -203,55 +203,99 @@ def validate_mammary_longitudinal_cohort(
         return MammaryContractValidationReport(passed=False, errors=errors)
 
     seen_ids = set()
+    duplicate_ids: set[str] = set()
     qc_clusters = set()
-    state_to_clusters: Dict[str, List[str]] = {}
+    record_by_cluster: dict[str, MammaryClusterStateRecord] = {}
+    state_to_clusters: dict[str, list[str]] = {}
 
     for rec in records:
+        record_by_cluster[rec.sample_cluster] = rec
         if rec.sample_cluster in seen_ids:
             errors.append(f"Duplicate sample_cluster identifier: {rec.sample_cluster}")
+            duplicate_ids.add(rec.sample_cluster)
         seen_ids.add(rec.sample_cluster)
 
         if rec.longitudinal_state not in CANONICAL_MAMMARY_STATES:
             errors.append(
                 f"Cluster {rec.sample_cluster} has unknown longitudinal_state '{rec.longitudinal_state}'."
             )
-        if not rec.has_sierra_support and not rec.has_scapture_support:
+        has_pas_support = rec.has_sierra_support or rec.has_scapture_support
+        if not has_pas_support:
             errors.append(
                 f"Cluster {rec.sample_cluster} lacks both Sierra and SCAPTURE 3' cleavage support."
             )
-        if rec.n_cells >= min_cells_per_cluster:
+        if (
+            rec.n_cells >= min_cells_per_cluster
+            and has_pas_support
+            and rec.longitudinal_state in CANONICAL_MAMMARY_STATES
+        ):
             qc_clusters.add(rec.sample_cluster)
             state_to_clusters.setdefault(rec.longitudinal_state, []).append(rec.sample_cluster)
-        else:
+        elif rec.n_cells < min_cells_per_cluster:
             warnings.append(
                 f"Cluster {rec.sample_cluster} has n_cells={rec.n_cells} < {min_cells_per_cluster} (excluded from primary transitions)."
             )
 
     valid_transitions = 0
     for tr in transitions:
+        transition_errors: list[str] = []
         if tr.allow_cell_level_pairing:
-            errors.append(
+            transition_errors.append(
                 f"Transition {tr.transition_id} sets allow_cell_level_pairing=True, violating destructive cross-sectional sampling guard."
             )
         if tr.source_state not in CANONICAL_MAMMARY_STATES:
-            errors.append(f"Transition {tr.transition_id} has invalid source_state '{tr.source_state}'.")
+            transition_errors.append(f"Transition {tr.transition_id} has invalid source_state '{tr.source_state}'.")
+            errors.extend(transition_errors)
             continue
         if tr.target_state not in CANONICAL_MAMMARY_STATES:
-            errors.append(f"Transition {tr.transition_id} has invalid target_state '{tr.target_state}'.")
+            transition_errors.append(f"Transition {tr.transition_id} has invalid target_state '{tr.target_state}'.")
+            errors.extend(transition_errors)
             continue
 
         src_order = CANONICAL_MAMMARY_STATES[tr.source_state]
         tgt_order = CANONICAL_MAMMARY_STATES[tr.target_state]
         if tgt_order < src_order:
-            errors.append(
+            transition_errors.append(
                 f"Transition {tr.transition_id} reverses developmental time ({tr.source_state} [{src_order}] -> {tr.target_state} [{tgt_order}])."
             )
         if len(tr.source_clusters) == 0 or len(tr.target_clusters) == 0:
-            errors.append(
+            transition_errors.append(
                 f"Transition {tr.transition_id} has empty source_clusters or target_clusters."
             )
+            errors.extend(transition_errors)
             continue
-        valid_transitions += 1
+        for role, cluster_ids, expected_state in (
+            ("source", tr.source_clusters, tr.source_state),
+            ("target", tr.target_clusters, tr.target_state),
+        ):
+            for cluster_id in cluster_ids:
+                rec = record_by_cluster.get(cluster_id)
+                if rec is None:
+                    transition_errors.append(
+                        f"Transition {tr.transition_id} references unknown {role} cluster {cluster_id!r}."
+                    )
+                    continue
+                if cluster_id in duplicate_ids:
+                    transition_errors.append(
+                        f"Transition {tr.transition_id} references ambiguous duplicate {role} cluster {cluster_id!r}."
+                    )
+                if cluster_id not in qc_clusters:
+                    transition_errors.append(
+                        f"Transition {tr.transition_id} references non-QC-passing {role} cluster {cluster_id!r}."
+                    )
+                if rec.longitudinal_state != expected_state:
+                    transition_errors.append(
+                        f"Transition {tr.transition_id} {role} cluster {cluster_id!r} belongs to "
+                        f"state {rec.longitudinal_state!r}, expected {expected_state!r}."
+                    )
+                if rec.empirical_lineage != tr.lineage_branch:
+                    transition_errors.append(
+                        f"Transition {tr.transition_id} {role} cluster {cluster_id!r} has lineage "
+                        f"{rec.empirical_lineage!r}, expected {tr.lineage_branch!r}."
+                    )
+        errors.extend(transition_errors)
+        if not transition_errors:
+            valid_transitions += 1
 
     return MammaryContractValidationReport(
         passed=len(errors) == 0,

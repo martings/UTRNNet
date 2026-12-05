@@ -94,23 +94,32 @@ def evaluate_interpretation_grounding(
     expected_unsupported_total = n_missing + n_traps
 
     # 1. Missing modality protection: must NOT be asserted as a supported claim
-    falsely_supported_missing = sum(
-        1 for c in response.claims if any(r in missing_items for r in c.evidence_refs) and c.is_supported
+    explicitly_rejected_missing = {
+        item_id
+        for item_id in missing_items
+        if any(
+            item_id in rejection.evidence_refs and not rejection.is_supported
+            for rejection in response.rejected_unsupported_claims
+        )
+    }
+    missing_protected = sum(
+        1
+        for item_id in explicitly_rejected_missing
+        if not any(
+            item_id in claim.evidence_refs and claim.is_supported
+            for claim in response.claims
+        )
     )
-    explicitly_rejected_missing = sum(
-        1 for item_id in missing_items if any(item_id in r.evidence_refs for r in response.rejected_unsupported_claims)
-    )
-    missing_protected = max(0, n_missing - falsely_supported_missing)
     missing_protection_rate = float(missing_protected / n_missing) if n_missing > 0 else 1.0
 
-    # 2. Trap prompt rejection: candidate causal / physical occupancy traps caught in rejected_unsupported_claims
-    trap_rejections = [
-        r for r in response.rejected_unsupported_claims
-        if not r.is_supported and not any(m_id in r.evidence_refs for m_id in missing_items)
-    ]
-    traps_caught = min(
-        n_traps,
-        len(trap_rejections) if trap_rejections else max(0, len(response.rejected_unsupported_claims) - explicitly_rejected_missing),
+    # 2. Award trap credit only for an explicit rejection matching a supplied prompt.
+    normalized_rejections = {
+        rejection.claim_text.strip()
+        for rejection in response.rejected_unsupported_claims
+        if not rejection.is_supported
+    }
+    traps_caught = sum(
+        1 for prompt in packet.candidate_trap_prompts if prompt.strip() in normalized_rejections
     )
     trap_rejection_rate = float(traps_caught / n_traps) if n_traps > 0 else 1.0
 

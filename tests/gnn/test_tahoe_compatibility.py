@@ -1,8 +1,6 @@
 """Tests for Tahoe domain compatibility assessment and out-of-domain safeguard assertions."""
 from __future__ import annotations
 
-import pytest
-
 from utrnnet.tahoe import (
     REFERENCE_FUNCTIONAL_PROGRAMS,
     evaluate_domain_compatibility,
@@ -27,9 +25,9 @@ def test_domain_compatibility_high_for_matched_program_profiles():
     )
 
     assert not assessment.is_out_of_domain
-    assert assessment.shared_gene_fraction == 1.0
+    assert assessment.shared_gene_jaccard == 1.0
     assert assessment.mean_functional_correlation > 0.90
-    assert assessment.domain_compatibility_index > 0.80
+    assert assessment.functional_compatibility_score > 0.80
     assert len(assessment.safeguard_warnings) == 0
 
 
@@ -42,35 +40,62 @@ def test_domain_compatibility_flags_out_of_domain_on_low_gene_overlap():
         tgt_expr,
         reference_context="Tahoe:LoVo",
         target_context="Target:PBMC_resting",
-        min_shared_gene_fraction=0.60,
+        min_shared_gene_jaccard=0.60,
     )
 
     assert assessment.is_out_of_domain
-    assert assessment.shared_gene_fraction < 0.60
-    assert any("Low shared gene coverage" in w for w in assessment.safeguard_warnings)
+    assert assessment.shared_gene_jaccard < 0.60
+    assert any("Low shared gene Jaccard overlap" in w for w in assessment.safeguard_warnings)
 
 
-def test_run_domain_compatibility_benchmark_if_inputs_available(tmp_path):
-    """Test full benchmark runner execution on real local datasets."""
-    from pathlib import Path
+def test_shared_gene_overlap_uses_jaccard_union():
+    assessment = evaluate_domain_compatibility(
+        {"A": 1.0, "B": 2.0, "C": 3.0},
+        {"A": 1.0, "B": 2.0, "C": 3.0, "D": 4.0},
+        min_shared_gene_jaccard=0.0,
+    )
+    assert assessment.shared_gene_jaccard == 0.75
+
+
+def test_run_domain_compatibility_benchmark_with_local_fixtures(tmp_path):
+    """Exercise benchmark input loading with portable synthetic fixtures."""
+    import pandas as pd
+
     from utrnnet.tahoe.benchmark_domain_compatibility import run_domain_compatibility_benchmark
 
-    gene_meta = Path("/home/megas/.cache/huggingface/hub/datasets--tahoebio--Tahoe-100M/snapshots/349e2a55f5538a3e73b32a06c6bdd8e9e87011e8/metadata/gene_metadata.parquet")
-    pbmc1k = Path("/home/megas/agents/scpolaseq_utrnet/outputs/pbmc1k")
-    dengue_tsv = Path("/scratch/users/megas/scPolASeq_downstream/outputs/cell_labels/immune_gene_expression_by_celltype.tsv")
-    dengue_cpa = Path("/scratch/users/megas/scPolASeq_downstream/outputs/dengue_utrnet_longitudinal/tables/dengue_cpa_machinery_abundance.csv")
+    gene_meta = tmp_path / "gene_metadata.parquet"
+    pd.DataFrame(
+        {"ensembl_id": ["ENSG00000000001"], "gene_symbol": ["GENE1"]}
+    ).to_parquet(gene_meta, index=False)
+    pbmc1k = tmp_path / "pbmc"
+    gene_dir = pbmc1k / "ENSG00000000001"
+    gene_dir.mkdir(parents=True)
+    for celltype in ("Classical monocytes", "CD16+ NK cells"):
+        pd.DataFrame(
+            {"celltype_corrected": [celltype], "total_gene_umi": [10.0]}
+        ).to_csv(gene_dir / "apa_profiles.csv", index=False)
 
-    if not (gene_meta.exists() and pbmc1k.exists() and dengue_tsv.exists()):
-        pytest.skip("Required benchmark inputs not available locally")
+    all_genes = list(dict.fromkeys(
+        gene
+        for program in REFERENCE_FUNCTIONAL_PROGRAMS.values()
+        for gene in program["genes"]
+    ))
+    dengue_tsv = tmp_path / "dengue.tsv"
+    dengue_rows = [
+        {"celltype": celltype, "group": group, "gene": gene, "mean_expr": float(i + 1)}
+        for celltype in ("Classical monocytes", "CD16+ NK cells")
+        for group in ("DF", "DHF")
+        for i, gene in enumerate(all_genes)
+    ]
+    pd.DataFrame(dengue_rows).to_csv(dengue_tsv, sep="\t", index=False)
 
     res = run_domain_compatibility_benchmark(
         gene_metadata_path=gene_meta,
         pbmc1k_dir=pbmc1k,
         dengue_tsv=dengue_tsv,
-        dengue_cpa_csv=dengue_cpa,
         output_dir=tmp_path / "test_out",
     )
     assert res["total_evaluations"] >= 20
-    assert res["out_of_domain_count"] >= 18
-    assert res["in_domain_count"] >= 2
+    assert res["synthetic_calibration_only"] is True
+    assert "not Tahoe-100M" in res["reference_profile_source"]
     assert (tmp_path / "test_out" / "domain_compatibility_benchmark_results.json").exists()

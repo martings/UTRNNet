@@ -1,10 +1,12 @@
-# Executable Specification: Tahoe-100M Functional Program Compatibility & Cross-Domain Transfer Benchmark (Stages B1–B5)
+# Specification: Exploratory Functional Compatibility and Future Tahoe Transfer Evaluation
+
+> **Scope correction:** The current runner uses hand-authored synthetic reference profiles for calibration. It does not evaluate Tahoe-100M expression data, latent embeddings, Wasserstein distance, or MMD. Its output is an exploratory functional-compatibility heuristic only, not the Domain Compatibility Index (DCI) or a Tahoe transfer benchmark.
 
 ## 1. Executive Summary & Objective
 
 The initial Tahoe-100M pilot demonstrated technical integration on a 339-cell slice of KRAS-mutant cancer lines (*LoVo* and *NCI-H460*). However, those cancer cell lines are **not** representative of resting primary immune cells or other tissue systems without functional validation.
 
-This benchmark establishes an evidence-gated protocol for **Tahoe-100M functional transfer**:
+The planned evidence-gated protocol for **Tahoe-100M functional transfer** is:
 1. **Audit basal transcriptomic states and expression programs** across Tahoe cell lines (Stage B1).
 2. **Map shared functional programs** (Interferon, Inflammation, RNA processing/3'-end, Stress/Translation, Proliferation) using versioned Reactome/GO gene sets (Stage B2).
 3. **Assess domain compatibility quantitatively** with strict out-of-domain safeguards (Stage B3).
@@ -47,20 +49,23 @@ Five versioned functional modules are constructed from Reactome and GO:
 
 ---
 
-## 4. Quantitative Domain Compatibility Assessment (`Stage B3`)
+## 4. Exploratory Functional-Compatibility Heuristic (current implementation)
 
-Prior to performing cross-domain transfer, compute the `DomainCompatibilityAssessment` via `evaluate_domain_compatibility`:
-1. **Shared Gene Coverage ($f_{\text{shared}}$):**
-   $$f_{\text{shared}} = \frac{|G_{\text{ref}} \cap G_{\text{target}}|}{\min(|G_{\text{ref}}|, |G_{\text{target}}|)} \ge 0.60$$
+`evaluate_domain_compatibility` currently reports a heuristic and does not authorize transfer:
+1. **Gene-set Jaccard overlap ($J$):**
+   $$J = \frac{|G_{\text{ref}} \cap G_{\text{target}}|}{|G_{\text{ref}} \cup G_{\text{target}}|} \ge 0.60$$
 2. **Mean Program Concordance ($\bar{r}_{\text{prog}}$):**
    Mean Pearson correlation across non-mitotic functional programs.
 3. **Cell Cycle Divergence Penalty ($P_{\text{cc}}$):**
    Quantifies proliferation divergence between transformed cell lines and resting primary cells.
-4. **Domain Compatibility Index (DCI):**
-   $$\text{DCI} = 0.5 \cdot f_{\text{shared}} + 0.5 \cdot \max(0, \bar{r}_{\text{prog}}) - 0.2 \cdot P_{\text{cc}}$$
+4. **Functional-compatibility score (heuristic, not DCI):**
+   $$S = \operatorname{clip}_{[0,1]}(0.5 \cdot J + 0.5 \cdot \max(0, \bar{r}_{\text{prog}}) - 0.2 \cdot P_{\text{cc}})$$
 
-### Out-of-Domain Safeguard Rule:
-If $\text{DCI} < 0.50$ or $f_{\text{shared}} < 0.60$:
+The implemented calculation contains no latent divergence term; Wasserstein/MMD-based DCI remains unimplemented.
+The current benchmark labels its synthetic reference profiles explicitly and is calibration-only.
+
+### Heuristic Safeguard Rule:
+If $S < 0.50$ or $J < 0.60$:
 - Flag `is_out_of_domain = True`.
 - Mark any transferred prediction as exploratory with elevated uncertainty (`uncertainty_level = "high"`).
 - Prohibit reporting transferred values as primary tissue measurements.

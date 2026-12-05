@@ -147,14 +147,13 @@ def train_masked_reconstruction(
             else:
                 d = HeteroData()
                 for nt in b.masked_data.node_types:
-                    d[nt].x = b.masked_data[nt].x
-                    d[nt].x_missing_mask = b.masked_data[nt].x_missing_mask
+                    for key, value in b.masked_data[nt].items():
+                        if isinstance(value, torch.Tensor):
+                            d[nt][key] = value
                 for et in b.masked_data.edge_types:
-                    d[et].edge_index = b.masked_data[et].edge_index
-                    d[et].edge_attr = b.masked_data[et].edge_attr
-                    d[et].edge_attr_missing_mask = b.masked_data[et].edge_attr_missing_mask
-                    d[et].evidence_tier_id = b.masked_data[et].evidence_tier_id
-                    d[et].edge_category = b.masked_data[et].edge_category
+                    for key, value in b.masked_data[et].items():
+                        if isinstance(value, torch.Tensor) or key == "edge_category":
+                            d[et][key] = value
                 clean_gs.append(d)
         if len(graph_list) > 1:
             batched_gpu_graph = Batch.from_data_list(clean_gs).to(dev)

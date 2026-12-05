@@ -55,23 +55,23 @@ def consolidate_prior_with_scpolaseq(
     g.consolidated_population = population_name
 
     # 1. Update Population node
-    n_cells = 1000.0
-    mean_si = 0.50
-    mean_mag = 0.00
-    mean_ent = 0.69
     if population_metadata is not None and len(population_metadata) > 0:
         row = population_metadata.iloc[0]
-        n_cells = float(row.get("n_cells", 1000.0))
-        mean_si = float(row.get("mean_shortening_index", 0.50))
-        mean_mag = float(row.get("mean_magnetization_genomic", 0.00))
-        mean_ent = float(row.get("mean_apa_entropy", 0.69))
-
-    g["population"].x[0, 0] = float(np.log1p(max(0.0, n_cells)))
-    g["population"].x[0, 1] = 1.0 if n_cells >= 20.0 else 0.0
-    g["population"].x[0, 2] = float(mean_si)
-    g["population"].x[0, 3] = float(mean_mag)
-    g["population"].x[0, 4] = float(mean_ent)
-    g["population"].x_missing_mask[:] = False
+        population_fields = (
+            ("n_cells", 0, lambda value: float(np.log1p(max(0.0, value)))),
+            ("mean_shortening_index", 2, float),
+            ("mean_magnetization_genomic", 3, float),
+            ("mean_apa_entropy", 4, float),
+        )
+        for field, column, transform in population_fields:
+            if field in row.index and pd.notna(row[field]):
+                value = float(row[field])
+                g["population"].x[0, column] = transform(value)
+                g["population"].x_missing_mask[0, column] = False
+        if "n_cells" in row.index and pd.notna(row["n_cells"]):
+            n_cells = float(row["n_cells"])
+            g["population"].x[0, 1] = 1.0 if n_cells >= 20.0 else 0.0
+            g["population"].x_missing_mask[0, 1] = False
     g["population"].node_ids = [f"population:{population_name}"]
 
     # 2. Update Regulators with observed cell-type abundances
@@ -81,19 +81,29 @@ def consolidate_prior_with_scpolaseq(
             reg_map = {}
             for _, r in reg_df.iterrows():
                 sym = str(r["regulator"]).strip().upper()
-                umi = float(r.get("mean_umi_per_cell", r.get("mean_umi", 0.0)))
-                ab_fact = float(r.get("abundance_factor", min(2.0, max(0.05, umi / 0.5 if umi > 0 else 0.1))))
-                reg_map[sym] = (umi, ab_fact)
+                umi = r.get("mean_umi_per_cell", r.get("mean_umi"))
+                ab_fact = r.get("abundance_factor")
+                if pd.notna(umi) or pd.notna(ab_fact):
+                    reg_map[sym] = (
+                        float(umi) if pd.notna(umi) else None,
+                        float(ab_fact) if pd.notna(ab_fact) else None,
+                    )
 
             reg_symbols = getattr(g["regulator"], "regulator_symbols", [])
             for i, sym in enumerate(reg_symbols):
                 sym_u = sym.strip().upper()
                 if sym_u in reg_map:
                     umi, ab_fact = reg_map[sym_u]
-                    g["regulator"].x[i, 0] = float(np.log1p(max(0.0, umi)))
-                    g["regulator"].x_missing_mask[i, 0] = False  # marked observed
-                    g["regulator"].x[i, 1] = float(ab_fact)
-                    g["regulator"].x_missing_mask[i, 1] = False
+                    if umi is not None:
+                        g["regulator"].x[i, 0] = float(np.log1p(max(0.0, umi)))
+                        g["regulator"].x_missing_mask[i, 0] = False
+                    if ab_fact is not None:
+                        g["regulator"].x[i, 1] = ab_fact
+                        g["regulator"].x_missing_mask[i, 1] = False
+                    if umi is not None:
+                        _update_population_observation_edges(
+                            g, "regulator", i, float(np.log1p(max(0.0, umi)))
+                        )
 
     # 3. Update Genes with observed cell-type expression and APA metrics
     if gene_expression_by_population is not None and len(gene_expression_by_population) > 0:
@@ -102,43 +112,75 @@ def consolidate_prior_with_scpolaseq(
             gene_map = {}
             for _, r in gene_df.iterrows():
                 sym = str(r["gene_symbol"]).strip()
-                umi = float(r.get("mean_umi", r.get("mean_gene_umi", 1.0)))
-                si = float(r.get("shortening_index", 0.50))
-                mag = float(r.get("magnetization_genomic", 0.00))
-                ent = float(r.get("apa_entropy", 0.69))
-                gene_map[sym] = (umi, si, mag, ent)
+                gene_map[sym] = r
 
             gene_symbols = getattr(g["gene"], "gene_symbols", [])
             for g_idx, sym in enumerate(gene_symbols):
                 if sym in gene_map:
-                    umi, si, mag, ent = gene_map[sym]
-                    g["gene"].x[g_idx, 0] = float(np.log1p(max(0.0, umi)))
-                    g["gene"].x_missing_mask[g_idx, 0] = False
-                    g["gene"].x[g_idx, 3] = float(si)
-                    g["gene"].x_missing_mask[g_idx, 3] = False
-                    g["gene"].x[g_idx, 4] = float(mag)
-                    g["gene"].x_missing_mask[g_idx, 4] = False
-                    g["gene"].x[g_idx, 5] = float(ent)
-                    g["gene"].x_missing_mask[g_idx, 5] = False
+                    row = gene_map[sym]
+                    for columns, column in (
+                        (("mean_umi", "mean_gene_umi"), 0),
+                        (("shortening_index",), 3),
+                        (("magnetization_genomic",), 4),
+                        (("apa_entropy",), 5),
+                    ):
+                        field = next((name for name in columns if name in row.index), None)
+                        if field is None or pd.isna(row[field]):
+                            continue
+                        value = float(row[field])
+                        if column == 0:
+                            value = float(np.log1p(max(0.0, value)))
+                        g["gene"].x[g_idx, column] = value
+                        g["gene"].x_missing_mask[g_idx, column] = False
+                        if column == 0:
+                            _update_population_observation_edges(g, "gene", g_idx, value)
 
     # 4. Update PAS sites with empirical cleavage usage (PDUI / proportion)
     if pas_quantification_by_population is not None and len(pas_quantification_by_population) > 0:
         pas_df = pas_quantification_by_population.copy()
-        # Index by pas_id or gene_symbol + region_type
+        # Match stable PAS IDs first, then use an available gene/site key.
         pas_node_ids = getattr(g["pas"], "node_ids", [])
         for p_idx, pid in enumerate(pas_node_ids):
-            # Parse pid: e.g. "pas:SAT1:exonic_proximal"
+            match = pas_df.iloc[0:0]
+            if "pas_id" in pas_df.columns:
+                match = pas_df[pas_df["pas_id"].astype(str) == str(pid)]
+            if match.empty:
+                parts = pid.split(":")
+                if len(parts) < 3 or "gene_symbol" not in pas_df.columns:
+                    continue
+                site_column = next(
+                    (name for name in ("site_type", "region_type") if name in pas_df.columns),
+                    None,
+                )
+                if site_column is None:
+                    continue
+                match = pas_df[
+                    (pas_df["gene_symbol"].astype(str) == parts[1])
+                    & (pas_df[site_column].astype(str) == parts[2])
+                ]
+            if match.empty:
+                continue
+            row = match.iloc[0]
+            prop_value = row.get("pas_proportion", row.get("usage"))
+            umi_value = row.get("pas_umi")
+            prop = float(prop_value) if pd.notna(prop_value) else None
+            umi = float(umi_value) if pd.notna(umi_value) else None
+            if prop is not None:
+                g["pas"].x[p_idx, 2] = prop
+                g["pas"].x_missing_mask[p_idx, 2] = False
+            if umi is not None:
+                g["pas"].x[p_idx, 3] = float(np.log1p(max(0.0, umi)))
+                g["pas"].x_missing_mask[p_idx, 3] = False
+
             parts = pid.split(":")
-            if len(parts) >= 3:
-                gsym, stype = parts[1], parts[2]
-                match = pas_df[(pas_df.get("gene_symbol", "") == gsym) & (pas_df.get("site_type", "") == stype)]
-                if len(match) > 0:
-                    row = match.iloc[0]
-                    prop = float(row.get("pas_proportion", row.get("usage", 0.5)))
-                    umi = float(row.get("pas_umi", 10.0))
-                    g["pas"].x[p_idx, 2] = float(prop)
-                    g["pas"].x[p_idx, 3] = float(np.log1p(max(0.0, umi)))
-                    g["pas"].x_missing_mask[p_idx, 3] = False
+            iso_id = f"isoform:{parts[1]}:{parts[2]}" if len(parts) >= 3 else None
+            iso_ids = getattr(g["utr_isoform"], "node_ids", [])
+            if iso_id in iso_ids:
+                iso_idx = iso_ids.index(iso_id)
+                if prop is not None:
+                    g["utr_isoform"].x[iso_idx, 2] = prop
+                    g["utr_isoform"].x_missing_mask[iso_idx, 2] = False
+                    _update_isoform_usage_edges(g, iso_idx, prop, umi)
 
     # Re-validate schema compliance
     rep = validate_cell_regulatory_state(g)
@@ -146,3 +188,62 @@ def consolidate_prior_with_scpolaseq(
         raise ValueError(f"Consolidated graph failed validation: {rep.errors}")
 
     return g
+
+
+def _update_population_observation_edges(
+    graph: HeteroData,
+    node_type: str,
+    node_index: int,
+    log1p_umi: float,
+) -> None:
+    edge_types = {
+        "gene": (
+            ("population", "expresses_gene", "gene"),
+            ("gene", "rev_expresses_gene", "population"),
+        ),
+        "regulator": (
+            ("population", "expresses_regulator", "regulator"),
+            ("regulator", "rev_expresses_regulator", "population"),
+        ),
+    }[node_type]
+    for edge_type in edge_types:
+        store = graph[edge_type]
+        endpoint = 1 if edge_type[2] == node_type else 0
+        rows = (store.edge_index[endpoint] == node_index).nonzero(as_tuple=True)[0]
+        if not rows.numel():
+            continue
+        store.edge_attr[rows, 0] = 1.0
+        store.edge_attr[rows, 1] = log1p_umi
+        store.edge_attr_missing_mask[rows, 0:2] = False
+        store.evidence_tier_id[rows] = EVIDENCE_TIER_TO_ID["Sierra_UMI"]
+        labels = getattr(store, "evidence_tier_labels", None)
+        if labels is not None:
+            for row in rows.tolist():
+                labels[row] = "Sierra_UMI"
+
+
+def _update_isoform_usage_edges(
+    graph: HeteroData,
+    isoform_index: int,
+    proportion: float,
+    umi: float | None,
+) -> None:
+    for edge_type in (
+        ("population", "uses_isoform", "utr_isoform"),
+        ("utr_isoform", "rev_uses_isoform", "population"),
+    ):
+        store = graph[edge_type]
+        endpoint = 1 if edge_type[2] == "utr_isoform" else 0
+        rows = (store.edge_index[endpoint] == isoform_index).nonzero(as_tuple=True)[0]
+        if not rows.numel():
+            continue
+        store.edge_attr[rows, 0] = proportion
+        store.edge_attr_missing_mask[rows, 0] = False
+        if umi is not None:
+            store.edge_attr[rows, 1] = float(np.log1p(max(0.0, umi)))
+            store.edge_attr_missing_mask[rows, 1] = False
+        store.evidence_tier_id[rows] = EVIDENCE_TIER_TO_ID["Sierra_UMI"]
+        labels = getattr(store, "evidence_tier_labels", None)
+        if labels is not None:
+            for row in rows.tolist():
+                labels[row] = "Sierra_UMI"

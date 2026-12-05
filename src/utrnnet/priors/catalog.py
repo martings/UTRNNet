@@ -8,7 +8,7 @@ Provides intrinsic directional effect vectors for:
 
 Every record captures:
 - Biophysical functional classification.
-- Intrinsic directional regulatory vector (decay_rate, expression_effect, apa_distal_shift, ipa_suppression, translation_rate).
+- Intrinsic directional regulatory vector (decay_rate, expression_effect, distal_pas, proximal_pas, ipa_suppression).
 - Verified consensus motifs.
 - Provenance-backed experimental capture assays (eCLIP ENCODE, PAR-CLIP, RIP-seq, PAT-seq).
 """
@@ -62,23 +62,23 @@ class IntrinsicRegulatoryVector:
         decay_rate: +1.0 accelerates decay (destabilizing), -1.0 protects mRNA (stabilizing).
         expression_effect: +1.0 increases steady-state mRNA abundance, -1.0 decreases abundance.
         apa_distal_shift: +1.0 promotes distal PAS usage (lengthening), -1.0 promotes proximal PAS (shortening).
+        apa_proximal_shift: +1.0 promotes proximal PAS usage (shortening), -1.0 promotes distal PAS (lengthening).
         ipa_suppression: +1.0 suppresses intronic polyadenylation (telescripting protection),
                          -1.0 activates premature intronic termination (IPA induction).
-        translation_rate: +1.0 stimulates translation initiation, -1.0 represses translation.
     """
     decay_rate: float
     expression_effect: float
     apa_distal_shift: float
+    apa_proximal_shift: float
     ipa_suppression: float
-    translation_rate: float
 
     def to_list(self) -> list[float]:
         return [
             float(self.decay_rate),
             float(self.expression_effect),
             float(self.apa_distal_shift),
+            float(self.apa_proximal_shift),
             float(self.ipa_suppression),
-            float(self.translation_rate),
         ]
 
 
@@ -102,8 +102,8 @@ class RBPPriorRecord:
             "decay_rate": self.intrinsic_vector.decay_rate,
             "expression_effect": self.intrinsic_vector.expression_effect,
             "apa_distal_shift": self.intrinsic_vector.apa_distal_shift,
+            "apa_proximal_shift": self.intrinsic_vector.apa_proximal_shift,
             "ipa_suppression": self.intrinsic_vector.ipa_suppression,
-            "translation_rate": self.intrinsic_vector.translation_rate,
             "consensus_motifs": list(self.consensus_motifs),
             "n_capture_assays": len(self.capture_evidence),
             "primary_pmid": self.capture_evidence[0].pubmed_id if self.capture_evidence else None,
@@ -127,7 +127,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
             expression_effect=0.90,
             apa_distal_shift=0.85,
             ipa_suppression=0.20,
-            translation_rate=0.70,
+            apa_proximal_shift=-0.85,
         ),
         consensus_motifs=("AUUUA", "AUUUUA", "UUUUU"),
         capture_evidence=(
@@ -170,7 +170,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
             expression_effect=0.80,
             apa_distal_shift=0.75,
             ipa_suppression=0.15,
-            translation_rate=0.60,
+            apa_proximal_shift=-0.75,
         ),
         consensus_motifs=("AUUUA", "UUUUU"),
         capture_evidence=(
@@ -199,7 +199,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
             expression_effect=-0.90,
             apa_distal_shift=-0.80,
             ipa_suppression=-0.10,
-            translation_rate=-0.60,
+            apa_proximal_shift=0.80,
         ),
         consensus_motifs=("UAUUUAU", "UUAUUUAUU", "AUUUA"),
         capture_evidence=(
@@ -241,7 +241,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
             expression_effect=-0.85,
             apa_distal_shift=-0.75,
             ipa_suppression=-0.10,
-            translation_rate=-0.50,
+            apa_proximal_shift=0.75,
         ),
         consensus_motifs=("UAUUUAU", "AUUUA"),
         capture_evidence=(
@@ -275,7 +275,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
             expression_effect=-0.80,
             apa_distal_shift=-0.70,
             ipa_suppression=0.00,
-            translation_rate=-0.40,
+            apa_proximal_shift=0.70,
         ),
         consensus_motifs=("AUUUA", "UAUUUA"),
         capture_evidence=(
@@ -300,7 +300,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
             expression_effect=-0.75,
             apa_distal_shift=-0.65,
             ipa_suppression=0.00,
-            translation_rate=-0.30,
+            apa_proximal_shift=0.65,
         ),
         consensus_motifs=("AUUUA", "UUUUU"),
         capture_evidence=(
@@ -333,7 +333,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
             expression_effect=-0.80,
             apa_distal_shift=-0.70,
             ipa_suppression=0.00,
-            translation_rate=-0.50,
+            apa_proximal_shift=0.70,
         ),
         consensus_motifs=("AUUUA",),
         capture_evidence=(
@@ -362,7 +362,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
             expression_effect=0.20,
             apa_distal_shift=0.95,
             ipa_suppression=0.40,
-            translation_rate=0.00,
+            apa_proximal_shift=-0.95,
         ),
         consensus_motifs=("UGUA",),
         capture_evidence=(
@@ -397,7 +397,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
             expression_effect=0.15,
             apa_distal_shift=0.90,
             ipa_suppression=0.35,
-            translation_rate=0.00,
+            apa_proximal_shift=-0.90,
         ),
         consensus_motifs=("UGUA",),
         capture_evidence=(
@@ -422,7 +422,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
             expression_effect=0.00,
             apa_distal_shift=-0.90,
             ipa_suppression=-0.30,
-            translation_rate=0.00,
+            apa_proximal_shift=0.90,
         ),
         consensus_motifs=("UGUUU", "UGUUG"),
         capture_evidence=(
@@ -448,7 +448,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
             expression_effect=0.25,
             apa_distal_shift=0.85,
             ipa_suppression=0.50,
-            translation_rate=0.10,
+            apa_proximal_shift=-0.85,
         ),
         consensus_motifs=("AAAAAA",),
         capture_evidence=(
@@ -474,7 +474,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
             expression_effect=0.70,
             apa_distal_shift=0.30,
             ipa_suppression=0.00,
-            translation_rate=0.85,
+            apa_proximal_shift=-0.30,
         ),
         consensus_motifs=("AAAAAA",),
         capture_evidence=(
@@ -503,7 +503,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
             expression_effect=0.30,
             apa_distal_shift=0.30,
             ipa_suppression=0.98,
-            translation_rate=0.00,
+            apa_proximal_shift=-0.30,
         ),
         consensus_motifs=("AGGUAAGU", "GUAAGU"),
         capture_evidence=(
@@ -529,7 +529,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
             expression_effect=0.20,
             apa_distal_shift=0.20,
             ipa_suppression=0.90,
-            translation_rate=0.00,
+            apa_proximal_shift=-0.20,
         ),
         consensus_motifs=("AUUGCACU",),
         capture_evidence=(
@@ -554,7 +554,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
             expression_effect=0.20,
             apa_distal_shift=0.25,
             ipa_suppression=0.85,
-            translation_rate=0.00,
+            apa_proximal_shift=-0.25,
         ),
         consensus_motifs=("UCUUU", "UUUUU"),
         capture_evidence=(
@@ -579,7 +579,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
             expression_effect=0.10,
             apa_distal_shift=-0.20,
             ipa_suppression=0.70,
-            translation_rate=0.40,
+            apa_proximal_shift=0.20,
         ),
         consensus_motifs=("GGAGGA",),
         capture_evidence=(
@@ -604,7 +604,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
             expression_effect=0.10,
             apa_distal_shift=-0.15,
             ipa_suppression=0.65,
-            translation_rate=0.20,
+            apa_proximal_shift=0.15,
         ),
         consensus_motifs=("UCCUC",),
         capture_evidence=(
@@ -629,7 +629,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
             expression_effect=-0.10,
             apa_distal_shift=-0.30,
             ipa_suppression=0.60,
-            translation_rate=-0.20,
+            apa_proximal_shift=0.30,
         ),
         consensus_motifs=("UCUUU",),
         capture_evidence=(
@@ -654,7 +654,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
             expression_effect=0.15,
             apa_distal_shift=0.20,
             ipa_suppression=0.80,
-            translation_rate=0.00,
+            apa_proximal_shift=-0.20,
         ),
         consensus_motifs=("UGUGU",),
         capture_evidence=(

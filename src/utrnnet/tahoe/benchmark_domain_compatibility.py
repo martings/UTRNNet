@@ -1,12 +1,10 @@
-"""Comprehensive Domain Compatibility Benchmark between Tahoe-100M and Target Biological States.
+"""Synthetic calibration of functional-compatibility scoring against target states.
 
-Implements Stage B1-B3 execution (Milestone M5 / Issue 1):
-- Audits Tahoe cancer cell line reference profiles (LoVo, NCI-H460, A549, MCF7)
-  against PBMC1k resting immune populations and Dengue acute/convalescent states (DF vs DHF).
-- Evaluates shared gene coverage, basal program concordance (Antiviral, Inflammation,
+- Uses hand-authored reference profiles named after cancer lines; these are not Tahoe-100M measurements.
+- Evaluates Jaccard gene-set overlap and basal program concordance (Antiviral, Inflammation,
   RNA processing/3'-end, Translation/stress, Cell cycle/mitosis).
-- Quantifies cell-cycle divergence penalty and the Domain Compatibility Index (DCI).
-- Enforces strict out-of-domain safeguards to prevent unvalidated extrapolation.
+- Quantifies an exploratory functional-compatibility heuristic; it is not the latent Wasserstein/MMD DCI.
+- Exercises out-of-domain safeguards but does not validate biological transfer.
 """
 from __future__ import annotations
 
@@ -104,8 +102,8 @@ def load_dengue_population_profiles(
     return profiles
 
 
-def build_tahoe_reference_profiles() -> dict[str, dict[str, float]]:
-    """Construct representative reference profiles for Tahoe-100M cancer cell lines.
+def build_synthetic_tahoe_calibration_profiles() -> dict[str, dict[str, float]]:
+    """Construct synthetic calibration profiles; these are not Tahoe-100M measurements.
 
     Includes LoVo (Bowel adenocarcinoma, KRAS G13D), NCI-H460 (Lung carcinoma, KRAS Q61H),
     A549 (Lung carcinoma, KRAS G12S), and MCF7 (Breast adenocarcinoma, ER+), reflecting
@@ -180,14 +178,14 @@ def run_domain_compatibility_benchmark(
     dengue_cpa_csv: Path | str | None = None,
     output_dir: Path | str = "outputs/tahoe_compatibility",
 ) -> dict[str, Any]:
-    """Execute the domain compatibility benchmark matrix and return structured results."""
+    """Run synthetic calibration against supplied target profiles; not a Tahoe data benchmark."""
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
     gene_map = load_gene_symbol_map(gene_metadata_path)
     pbmc_profiles = load_pbmc1k_population_profiles(pbmc1k_dir, gene_map)
     dengue_profiles = load_dengue_population_profiles(dengue_tsv, dengue_cpa_csv)
-    tahoe_profiles = build_tahoe_reference_profiles()
+    tahoe_profiles = build_synthetic_tahoe_calibration_profiles()
 
     assessments: list[DomainCompatibilityAssessment] = []
 
@@ -211,8 +209,8 @@ def run_domain_compatibility_benchmark(
                 tgt_expr,
                 reference_context=ref_name,
                 target_context=tgt_name,
-                min_shared_gene_fraction=0.60,
-                min_compatibility_index=0.50,
+                min_shared_gene_jaccard=0.60,
+                min_compatibility_score=0.50,
             )
             assessments.append(assess)
 
@@ -225,8 +223,8 @@ def run_domain_compatibility_benchmark(
             dengue_nk_df,
             reference_context="PositiveControl:Dengue_Monocytes_DF",
             target_context="Target:Dengue_NK_cells_DF",
-            min_shared_gene_fraction=0.60,
-            min_compatibility_index=0.50,
+            min_shared_gene_jaccard=0.60,
+            min_compatibility_score=0.50,
         )
         assessments.append(intra_assess)
 
@@ -238,8 +236,8 @@ def run_domain_compatibility_benchmark(
             dengue_mono_dhf,
             reference_context="PositiveControl:Dengue_Monocytes_DF",
             target_context="Target:Dengue_Monocytes_DHF",
-            min_shared_gene_fraction=0.60,
-            min_compatibility_index=0.50,
+            min_shared_gene_jaccard=0.60,
+            min_compatibility_score=0.50,
         )
         assessments.append(severity_assess)
 
@@ -261,14 +259,16 @@ def run_domain_compatibility_benchmark(
     total_evals = len(assessments)
     ood_count = sum(1 for a in assessments if a.is_out_of_domain)
     in_domain_count = total_evals - ood_count
-    mean_dci = float(np.mean([a.domain_compatibility_index for a in assessments]))
+    mean_score = float(np.mean([a.functional_compatibility_score for a in assessments]))
 
     results = {
-        "benchmark_name": "tahoe_pbmc_dengue_domain_compatibility/v0.1",
+        "benchmark_name": "synthetic_tahoe_profile_calibration/v0.1",
+        "reference_profile_source": "synthetic calibration values; not Tahoe-100M expression measurements",
+        "synthetic_calibration_only": True,
         "total_evaluations": total_evals,
         "out_of_domain_count": ood_count,
         "in_domain_count": in_domain_count,
-        "mean_domain_compatibility_index": round(mean_dci, 4),
+        "mean_functional_compatibility_score": round(mean_score, 4),
         "assessments": [asdict(a) for a in assessments],
     }
 
@@ -280,20 +280,25 @@ def run_domain_compatibility_benchmark(
 
 
 def main() -> int:
-    gene_meta = "/home/megas/.cache/huggingface/hub/datasets--tahoebio--Tahoe-100M/snapshots/349e2a55f5538a3e73b32a06c6bdd8e9e87011e8/metadata/gene_metadata.parquet"
-    pbmc1k = "/home/megas/agents/scpolaseq_utrnet/outputs/pbmc1k"
-    dengue_tsv = "/scratch/users/megas/scPolASeq_downstream/outputs/cell_labels/immune_gene_expression_by_celltype.tsv"
-    dengue_cpa = "/scratch/users/megas/scPolASeq_downstream/outputs/dengue_utrnet_longitudinal/tables/dengue_cpa_machinery_abundance.csv"
+    import argparse
 
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--gene-metadata", required=True)
+    parser.add_argument("--pbmc1k-dir", required=True)
+    parser.add_argument("--dengue-tsv", required=True)
+    parser.add_argument("--dengue-cpa-csv")
+    parser.add_argument("--output-dir", default="outputs/tahoe_compatibility")
+    args = parser.parse_args()
     res = run_domain_compatibility_benchmark(
-        gene_metadata_path=gene_meta,
-        pbmc1k_dir=pbmc1k,
-        dengue_tsv=dengue_tsv,
-        dengue_cpa_csv=dengue_cpa,
+        gene_metadata_path=args.gene_metadata,
+        pbmc1k_dir=args.pbmc1k_dir,
+        dengue_tsv=args.dengue_tsv,
+        dengue_cpa_csv=args.dengue_cpa_csv,
+        output_dir=args.output_dir,
     )
-    print(f"Benchmark completed: {res['total_evaluations']} evaluations, "
+    print(f"Synthetic calibration completed: {res['total_evaluations']} evaluations, "
           f"{res['out_of_domain_count']} out-of-domain, "
-          f"mean DCI={res['mean_domain_compatibility_index']}")
+          f"mean heuristic score={res['mean_functional_compatibility_score']}")
     return 0
 
 

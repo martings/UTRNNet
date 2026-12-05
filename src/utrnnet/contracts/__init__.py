@@ -4,6 +4,7 @@ from .apa_metrics import (
     APAMetricDefinition,
     compute_fixed_basis_genomic_magnetization,
     compute_rank_shortening_index,
+    compute_shortening_index_contrast,
     compute_strand_ordered_pas,
     validate_apa_metric_semantics,
 )
@@ -114,6 +115,7 @@ __all__ = [
     "build_and_validate_dengue_contrast",
     "compute_fixed_basis_genomic_magnetization",
     "compute_rank_shortening_index",
+    "compute_shortening_index_contrast",
     "compute_strand_ordered_pas",
     "from_cell_regulatory_state_v0_1",
     "validate_apa_metric_semantics",

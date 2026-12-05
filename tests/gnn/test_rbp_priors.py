@@ -62,6 +62,10 @@ def test_rbp_prior_catalog_integrity():
     # 5. Splicing / Telescripting
     u1_70k = get_rbp_prior("SNRNP70")
     assert u1_70k.intrinsic_vector.ipa_suppression >= 0.90  # protects against intronic PAS
+    assert u1_70k.intrinsic_vector.apa_proximal_shift == pytest.approx(
+        -u1_70k.intrinsic_vector.apa_distal_shift
+    )
+    assert "translation_rate" not in u1_70k.to_dict()
 
 
 def test_preassembled_graph_builder_schema_validity():
@@ -82,6 +86,18 @@ def test_preassembled_graph_builder_schema_validity():
     assert hasattr(g["regulator"], "intrinsic_vector")
     assert g["regulator"].intrinsic_vector.shape == (len(RBP_PRIOR_REGISTRY), 5)
     assert hasattr(g["regulator"], "functional_classes")
+    assert g["population"].x_missing_mask.all()
+    assert g["pas"].x_missing_mask[:, 2].all()
+    assert g["utr_isoform"].x_missing_mask[:, 2].all()
+    uses_isoform = ("population", "uses_isoform", "utr_isoform")
+    assert g[uses_isoform].evidence_tier_id.eq(13).all()
+    assert g[uses_isoform].edge_attr_missing_mask[:, 0].all()
+    candidate_binding = ("regulatory_region", "candidate_binding", "regulator")
+    assert g[candidate_binding].edge_attr_missing_mask[:, 3].all()
+    assert torch.allclose(
+        g[candidate_binding].edge_attr[:, 2],
+        torch.full_like(g[candidate_binding].edge_attr[:, 2], 0.25),
+    )
 
     # Check edge categories
     for etype in g.edge_types:
@@ -131,10 +147,67 @@ def test_consolidation_with_scpolaseq_data():
     assert cons["gene"].x_missing_mask[sat1_idx, 0] is False or not cons["gene"].x_missing_mask[sat1_idx, 0].item()
     assert cons["gene"].x[sat1_idx, 3].item() == pytest.approx(0.42, abs=1e-4)
     assert cons["gene"].x[sat1_idx, 4].item() == pytest.approx(-0.15, abs=1e-4)
+    sat1_iso_idx = cons["utr_isoform"].node_ids.index("isoform:SAT1:exonic_proximal")
+    uses_isoform = ("population", "uses_isoform", "utr_isoform")
+    edge_idx = (cons[uses_isoform].edge_index[1] == sat1_iso_idx).nonzero(as_tuple=True)[0].item()
+    assert cons[uses_isoform].edge_attr[edge_idx, 0].item() == pytest.approx(0.58)
+    assert not cons[uses_isoform].edge_attr_missing_mask[edge_idx, 0].item()
+    reverse = ("utr_isoform", "rev_uses_isoform", "population")
+    reverse_idx = (cons[reverse].edge_index[0] == sat1_iso_idx).nonzero(as_tuple=True)[0].item()
+    assert cons[reverse].edge_attr[reverse_idx, 0].item() == pytest.approx(0.58)
 
     # 4. Check schema validity
     rep = validate_cell_regulatory_state(cons)
     assert rep.valid is True
+
+
+def test_consolidation_preserves_missing_population_and_optional_apa_values():
+    prior = build_preassembled_regulatory_prior_graph(seed=7)
+    gene_df = pd.DataFrame([{"gene_symbol": "SAT1", "mean_umi": 2.0}])
+    consolidated = consolidate_prior_with_scpolaseq(
+        prior,
+        gene_expression_by_population=gene_df,
+        population_name="partial",
+    )
+    sat1_idx = consolidated["gene"].gene_symbols.index("SAT1")
+    assert consolidated["gene"].x_missing_mask[sat1_idx, 3:].all()
+    assert consolidated["population"].x_missing_mask.all()
+    assert consolidated["pas"].x_missing_mask[:, 2].all()
+
+    pas_id = "pas:SAT1:exonic_proximal"
+    pas_df = pd.DataFrame([{"pas_id": pas_id, "pas_proportion": 0.7, "pas_umi": 12.0}])
+    consolidated = consolidate_prior_with_scpolaseq(prior, pas_quantification_by_population=pas_df)
+    pas_idx = consolidated["pas"].node_ids.index(pas_id)
+    iso_idx = consolidated["utr_isoform"].node_ids.index("isoform:SAT1:exonic_proximal")
+    assert consolidated["pas"].x[pas_idx, 2].item() == pytest.approx(0.7)
+    assert consolidated["utr_isoform"].x[iso_idx, 2].item() == pytest.approx(0.7)
+    fallback_df = pd.DataFrame([{
+        "pas_id": "unmatched",
+        "gene_symbol": "SAT1",
+        "site_type": "exonic_proximal",
+        "pas_proportion": 0.6,
+    }])
+    consolidated = consolidate_prior_with_scpolaseq(prior, pas_quantification_by_population=fallback_df)
+    assert consolidated["pas"].x[pas_idx, 2].item() == pytest.approx(0.6)
+
+
+def test_directional_benchmark_requires_a_trained_checkpoint():
+    from utrnnet.evaluation.directional_prior_benchmark import run_directional_prior_benchmark
+
+    with pytest.raises(ValueError, match="trained model checkpoint is required"):
+        run_directional_prior_benchmark()
+
+
+def test_directional_benchmark_requires_nontrivial_effects_and_apa_consistency():
+    from utrnnet.evaluation.directional_prior_benchmark import (
+        _cross_tissue_directions_agree,
+        _direction_agrees,
+    )
+
+    assert not _direction_agrees(0.0, 1, 1e-4)
+    assert _direction_agrees(-0.2, -1, 1e-4)
+    assert not _cross_tissue_directions_agree(-0.2, -0.3, 0.1, -0.2, 1e-4)
+    assert _cross_tissue_directions_agree(-0.2, -0.3, 0.1, 0.2, 1e-4)
 
 
 def test_huggingface_bundle_generation(tmp_path: Path):
@@ -166,13 +239,13 @@ def test_huggingface_bundle_generation(tmp_path: Path):
 def test_directional_prior_agreement_and_perturbation():
     """Verify that GNN forward pass and perturbation-conditioned head propagate intrinsic RBP priors."""
     g = build_preassembled_regulatory_prior_graph(seed=99)
-    model = UTRNNetHeteroGNN(hidden_channels=32, num_layers=2, heads=2, dropout=0.0)
+    model = UTRNNetHeteroGNN(hidden_channels=2, num_layers=2, heads=2, dropout=0.0)
     model.eval()
 
     # Forward pass
     pred_dict, z_dict = model(g)
     for ntype in g.node_types:
-        assert z_dict[ntype].shape == (g[ntype].x.shape[0], 32)
+        assert z_dict[ntype].shape == (g[ntype].x.shape[0], 2)
 
     # Perturbation pass: simulate ELAVL1 knockdown (-1.0) vs ZFP36 knockdown (-1.0)
     n_reg = g["regulator"].num_nodes

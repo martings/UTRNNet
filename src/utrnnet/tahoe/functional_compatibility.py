@@ -64,11 +64,11 @@ class DomainCompatibilityAssessment:
     reference_context: str
     target_context: str
     n_shared_genes: int
-    shared_gene_fraction: float
+    shared_gene_jaccard: float
     program_correlations: dict[str, float]
     mean_functional_correlation: float
     cell_cycle_divergence_penalty: float
-    domain_compatibility_index: float
+    functional_compatibility_score: float
     is_out_of_domain: bool
     safeguard_warnings: list[str] = field(default_factory=list)
 
@@ -79,16 +79,14 @@ def evaluate_domain_compatibility(
     *,
     reference_context: str = "Tahoe-100M:cancer_cell_lines",
     target_context: str = "scPolASeq:primary_immune_cells",
-    min_shared_gene_fraction: float = 0.60,
-    min_compatibility_index: float = 0.50,
+    min_shared_gene_jaccard: float = 0.60,
+    min_compatibility_score: float = 0.50,
 ) -> DomainCompatibilityAssessment:
-    """Assess whether Tahoe reference expression states are transferable to a target context.
+    """Calculate an exploratory functional-compatibility heuristic.
 
-    Evaluates:
-    1. Shared gene coverage.
-    2. Concordance across shared functional programs (antiviral, inflammation, RNA processing).
-    3. Cell cycle divergence (cancer lines typically have elevated mitotic programs relative to resting cells).
-    4. Out-of-domain flag if compatibility is below threshold.
+    The score combines Jaccard gene-set overlap, functional-program Pearson
+    correlations, and a cell-cycle penalty. It is not the latent Wasserstein/MMD
+    DCI described in earlier project drafts and must not be interpreted as one.
     """
     ref_genes = set(reference_expression.keys())
     tgt_genes = set(target_expression.keys())
@@ -97,12 +95,12 @@ def evaluate_domain_compatibility(
     if not ref_genes or not tgt_genes:
         raise ValueError("Reference and target gene sets must be non-empty")
 
-    shared_fraction = float(len(shared_genes) / min(len(ref_genes), len(tgt_genes)))
+    shared_jaccard = float(len(shared_genes) / len(ref_genes | tgt_genes))
 
     warnings: list[str] = []
-    if shared_fraction < min_shared_gene_fraction:
+    if shared_jaccard < min_shared_gene_jaccard:
         warnings.append(
-            f"Low shared gene coverage ({shared_fraction:.2%} < {min_shared_gene_fraction:.2%})"
+            f"Low shared gene Jaccard overlap ({shared_jaccard:.2%} < {min_shared_gene_jaccard:.2%})"
         )
 
     prog_corrs: dict[str, float] = {}
@@ -138,15 +136,18 @@ def evaluate_domain_compatibility(
     cc_corr = prog_corrs.get("cell_cycle_proliferation", 0.0)
     cc_penalty = max(0.0, float(0.5 * (1.0 - cc_corr)))
 
-    # Composite Domain Compatibility Index in [0.0, 1.0]
-    raw_index = 0.5 * shared_fraction + 0.5 * max(0.0, mean_corr) - 0.2 * cc_penalty
-    dci = float(np.clip(raw_index, 0.0, 1.0))
+    # Exploratory compatibility heuristic in [0.0, 1.0].
+    raw_index = 0.5 * shared_jaccard + 0.5 * max(0.0, mean_corr) - 0.2 * cc_penalty
+    compatibility_score = float(np.clip(raw_index, 0.0, 1.0))
 
-    is_ood = dci < min_compatibility_index or shared_fraction < min_shared_gene_fraction
+    is_ood = (
+        compatibility_score < min_compatibility_score
+        or shared_jaccard < min_shared_gene_jaccard
+    )
 
     if is_ood:
         warnings.append(
-            f"Domain compatibility index ({dci:.3f} < {min_compatibility_index:.3f}) marks comparison "
+            f"Functional compatibility score ({compatibility_score:.3f} < {min_compatibility_score:.3f}) marks comparison "
             f"OUT-OF-DOMAIN. Inferred responses must not be claimed as observed primary cell measurements."
         )
 
@@ -154,11 +155,11 @@ def evaluate_domain_compatibility(
         reference_context=reference_context,
         target_context=target_context,
         n_shared_genes=len(shared_genes),
-        shared_gene_fraction=round(shared_fraction, 4),
+        shared_gene_jaccard=round(shared_jaccard, 4),
         program_correlations=prog_corrs,
         mean_functional_correlation=round(mean_corr, 4),
         cell_cycle_divergence_penalty=round(cc_penalty, 4),
-        domain_compatibility_index=round(dci, 4),
+        functional_compatibility_score=round(compatibility_score, 4),
         is_out_of_domain=is_ood,
         safeguard_warnings=warnings,
     )

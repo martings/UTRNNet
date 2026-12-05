@@ -21,6 +21,7 @@ from utrnnet.graphs import (
     randomize_hetero_graph_edges,
 )
 from utrnnet.models import TrivialNonGraphBaseline, UTRNNetHeteroGNN
+from utrnnet.priors import build_preassembled_regulatory_prior_graph
 from utrnnet.training import (
     TrainingConfig,
     compute_masked_reconstruction_loss,
@@ -164,3 +165,28 @@ def test_minimal_training_checkpoint_and_three_way_benchmark(tmp_path: Path):
     assert comp.gnn_true_graph_final_mse > 0.0
     assert comp.baseline_final_mse > 0.0
     assert comp.gnn_random_control_final_mse > 0.0
+
+
+def test_fixed_mask_multi_graph_batch_preserves_intrinsic_prior():
+    graph = build_preassembled_regulatory_prior_graph(seed=17)
+    model = UTRNNetHeteroGNN(hidden_channels=8, num_layers=1, heads=2, dropout=0.0)
+    original_forward = model.forward
+    observed = {"intrinsic_vector": False, "pas_site_class": False}
+
+    def inspect_batch(data):
+        observed["intrinsic_vector"] = data["regulator"].intrinsic_vector.shape[1] == 5
+        observed["pas_site_class"] = data["pas"].pas_site_class.numel() == data["pas"].x.size(0)
+        return original_forward(data)
+
+    model.forward = inspect_batch
+    config = TrainingConfig(
+        hidden_channels=8,
+        num_layers=1,
+        heads=2,
+        dropout=0.0,
+        epochs=1,
+        mask_ratio=0.2,
+        device="cpu",
+    )
+    train_masked_reconstruction(model, [graph, graph.clone()], config)
+    assert observed == {"intrinsic_vector": True, "pas_site_class": True}

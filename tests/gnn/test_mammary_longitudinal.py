@@ -1,6 +1,8 @@
 """Unit tests for the `mammary-longitudinal/v0.1` contract and multi-modal PAS tier harmonization."""
 from __future__ import annotations
 
+from dataclasses import replace
+
 from utrnnet.contracts import (
     CANONICAL_MAMMARY_STATES,
     CANONICAL_MAMMARY_TRANSITIONS,
@@ -100,6 +102,62 @@ def test_mammary_contract_rejects_cell_pairing_and_time_reversal() -> None:
     assert report.passed is False
     assert any("allow_cell_level_pairing=True" in e for e in report.errors)
     assert any("reverses developmental time" in e for e in report.errors)
+
+
+def test_mammary_contract_requires_valid_transition_cluster_joins() -> None:
+    records = [
+        MammaryClusterStateRecord(
+            sample_cluster="source",
+            sample_id="source",
+            cluster_id="cluster_1",
+            study_id="study",
+            stage_label="E16",
+            longitudinal_state="Ontogeny_Basal_E16_P4",
+            empirical_lineage="Basal / Myoepithelial",
+            n_cells=100,
+            mean_total_umi=1000,
+        ),
+        MammaryClusterStateRecord(
+            sample_cluster="target",
+            sample_id="target",
+            cluster_id="cluster_2",
+            study_id="study",
+            stage_label="5wk",
+            longitudinal_state="Puberty_Ductal_5wk",
+            empirical_lineage="Basal / Myoepithelial",
+            n_cells=100,
+            mean_total_umi=1000,
+        ),
+    ]
+    transition = MammaryTransitionSpec(
+        transition_id="valid",
+        source_state="Ontogeny_Basal_E16_P4",
+        target_state="Puberty_Ductal_5wk",
+        lineage_branch="Basal / Myoepithelial",
+        source_clusters=("source",),
+        target_clusters=("target",),
+    )
+    assert validate_mammary_longitudinal_cohort(records, [transition]).n_transitions_valid == 1
+
+    unknown = replace(transition, source_clusters=("missing",))
+    report = validate_mammary_longitudinal_cohort(records, [unknown])
+    assert report.n_transitions_valid == 0
+    assert any("unknown source cluster" in error for error in report.errors)
+
+    wrong_state = replace(transition, source_clusters=("target",))
+    report = validate_mammary_longitudinal_cohort(records, [wrong_state])
+    assert report.n_transitions_valid == 0
+    assert any("expected 'Ontogeny_Basal_E16_P4'" in error for error in report.errors)
+
+    low_qc = replace(records[0], n_cells=1)
+    report = validate_mammary_longitudinal_cohort([low_qc, records[1]], [transition])
+    assert report.n_transitions_valid == 0
+    assert any("non-QC-passing source cluster" in error for error in report.errors)
+
+    unsupported = replace(records[0], has_sierra_support=False, has_scapture_support=False)
+    report = validate_mammary_longitudinal_cohort([unsupported, records[1]], [transition])
+    assert report.n_transitions_valid == 0
+    assert any("non-QC-passing source cluster" in error for error in report.errors)
 
 
 def test_resolve_multimodal_pas_tier() -> None:

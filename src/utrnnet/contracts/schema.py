@@ -146,6 +146,7 @@ EVIDENCE_TIER_TO_ID: dict[str, int] = {
     "curated_UMI": 10,
     "expression_correlation": 11,
     "curated_literature_and_correlation": 12,
+    "prior_only": 13,
 }
 
 ID_TO_EVIDENCE_TIER: dict[int, str] = {v: k for k, v in EVIDENCE_TIER_TO_ID.items()}
@@ -164,6 +165,7 @@ EVIDENCE_TIER_FACTORS: dict[str, float] = {
     "observed_reference": 1.0,
     "Sierra_UMI": 1.0,
     "curated_UMI": 1.0,
+    "prior_only": 0.35,
 }
 
 AMBIGUITY_STATUS_TO_CODE: dict[str, int] = {

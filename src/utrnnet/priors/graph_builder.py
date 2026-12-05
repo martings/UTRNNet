@@ -202,11 +202,11 @@ def build_preassembled_regulatory_prior_graph(
         gene_x[g_idx, 2] = float(n_pas)
         gene_missing[g_idx, 2] = False
         gene_x[g_idx, 3] = 0.5  # balanced default Shortening Index
-        gene_missing[g_idx, 3] = False
+        gene_missing[g_idx, 3] = True
         gene_x[g_idx, 4] = 0.0  # neutral genomic magnetization
-        gene_missing[g_idx, 4] = False
+        gene_missing[g_idx, 4] = True
         gene_x[g_idx, 5] = float(np.log(n_pas)) if n_pas > 1 else 0.0
-        gene_missing[g_idx, 5] = False
+        gene_missing[g_idx, 5] = True
 
     data["gene"].x = torch.from_numpy(gene_x)
     data["gene"].x_missing_mask = torch.from_numpy(gene_missing)
@@ -218,7 +218,7 @@ def build_preassembled_regulatory_prior_graph(
     # -------------------------------------------------------------
     n_pops = 1
     pop_x = np.zeros((n_pops, len(NODE_FEATURE_SCHEMAS["population"])), dtype=np.float32)
-    pop_missing = np.zeros((n_pops, len(NODE_FEATURE_SCHEMAS["population"])), dtype=bool)
+    pop_missing = np.ones((n_pops, len(NODE_FEATURE_SCHEMAS["population"])), dtype=bool)
     # Features: (log1p_n_cells, meets_min_cells, mean_shortening_index, mean_magnetization_genomic, mean_apa_entropy)
     pop_x[0, 0] = float(np.log1p(1000.0))
     pop_x[0, 1] = 1.0
@@ -235,6 +235,7 @@ def build_preassembled_regulatory_prior_graph(
     pas_rows: list[list[float]] = []
     pas_missing_rows: list[list[bool]] = []
     pas_node_ids: list[str] = []
+    pas_site_classes: list[int] = []
     pas_region_types: list[str] = []
 
     iso_rows: list[list[float]] = []
@@ -290,20 +291,23 @@ def build_preassembled_regulatory_prior_graph(
 
             # PAS features: (relative_coord_norm, strand_sign, pas_proportion, log1p_pas_umi, usage_ci_width)
             pas_rows.append([rel_coord, 1.0, pas_prop, 0.0, 0.10])
-            pas_missing_rows.append([False, False, False, True, False])
+            pas_missing_rows.append([False, False, True, True, False])
             p_node_id = f"pas:{sym}:{stype}"
             pas_node_ids.append(p_node_id)
+            pas_site_classes.append(
+                2 if is_intronic else 0 if "proximal" in stype else 1 if "distal" in stype else 3
+            )
 
             # Edge: gene -> has_pas -> pas & rev
             edge_dict[("gene", "has_pas", "pas")].append((g_idx, curr_pas_idx))
             edge_attr_dict[("gene", "has_pas", "pas")].append([1.0, 1.0])
             edge_missing_dict[("gene", "has_pas", "pas")].append([False, False])
-            edge_tier_dict[("gene", "has_pas", "pas")].append(EVIDENCE_TIER_TO_ID["observed_reference"])
+            edge_tier_dict[("gene", "has_pas", "pas")].append(EVIDENCE_TIER_TO_ID["annotation_model"])
 
             edge_dict[("pas", "rev_has_pas", "gene")].append((curr_pas_idx, g_idx))
             edge_attr_dict[("pas", "rev_has_pas", "gene")].append([1.0, 1.0])
             edge_missing_dict[("pas", "rev_has_pas", "gene")].append([False, False])
-            edge_tier_dict[("pas", "rev_has_pas", "gene")].append(EVIDENCE_TIER_TO_ID["observed_reference"])
+            edge_tier_dict[("pas", "rev_has_pas", "gene")].append(EVIDENCE_TIER_TO_ID["annotation_model"])
 
             # UTR isoform defined by this PAS
             curr_iso_idx = iso_global_idx
@@ -312,7 +316,7 @@ def build_preassembled_regulatory_prior_graph(
             seq_len = 450.0 if is_intronic else (600.0 + rel_coord * 1800.0)
             # Isoform features: (log1p_sequence_length, model_weight, pas_proportion, is_unique_model, is_model_dependent, is_unresolved, is_suspicious)
             iso_rows.append([float(np.log1p(seq_len)), 1.0, pas_prop, 1.0, 0.0, 0.0, 0.0])
-            iso_missing_rows.append([False, False, False, False, False, False, False])
+            iso_missing_rows.append([False, False, True, False, False, False, False])
 
             # Edge: pas -> defines_isoform -> utr_isoform & rev
             edge_dict[("pas", "defines_isoform", "utr_isoform")].append((curr_pas_idx, curr_iso_idx))
@@ -328,13 +332,13 @@ def build_preassembled_regulatory_prior_graph(
             # Population uses isoform
             edge_dict[("population", "uses_isoform", "utr_isoform")].append((0, curr_iso_idx))
             edge_attr_dict[("population", "uses_isoform", "utr_isoform")].append([pas_prop, 0.0, 0.10, 1.0])
-            edge_missing_dict[("population", "uses_isoform", "utr_isoform")].append([False, True, False, False])
-            edge_tier_dict[("population", "uses_isoform", "utr_isoform")].append(EVIDENCE_TIER_TO_ID["observed_reference"])
+            edge_missing_dict[("population", "uses_isoform", "utr_isoform")].append([True, True, False, False])
+            edge_tier_dict[("population", "uses_isoform", "utr_isoform")].append(EVIDENCE_TIER_TO_ID["prior_only"])
 
             edge_dict[("utr_isoform", "rev_uses_isoform", "population")].append((curr_iso_idx, 0))
             edge_attr_dict[("utr_isoform", "rev_uses_isoform", "population")].append([pas_prop, 0.0, 0.10, 1.0])
-            edge_missing_dict[("utr_isoform", "rev_uses_isoform", "population")].append([False, True, False, False])
-            edge_tier_dict[("utr_isoform", "rev_uses_isoform", "population")].append(EVIDENCE_TIER_TO_ID["observed_reference"])
+            edge_missing_dict[("utr_isoform", "rev_uses_isoform", "population")].append([True, True, False, False])
+            edge_tier_dict[("utr_isoform", "rev_uses_isoform", "population")].append(EVIDENCE_TIER_TO_ID["prior_only"])
 
             # Create specific regulatory regions
             # A) For distal 3'UTR: contains ARE region and CFIm UGUA region
@@ -399,32 +403,30 @@ def build_preassembled_regulatory_prior_graph(
                 # Edge: regulatory_region -> candidate_binding -> regulator & rev
                 reg_idx = rbp_list.index(reg_sym)
                 # inferred_candidate edge schema: (sequence_or_cis_prior, accessibility, evidence_factor, interaction_score, is_complete_prediction)
-                # Note: interaction_score is set to log-odds binding prior
-                rec_r = get_rbp_prior(reg_sym)
-                interaction_score = float(np.clip(rec_r.intrinsic_vector.apa_distal_shift, -1.0, 1.0))
-                cand_attr = [1.0, 0.85, ev_factor, interaction_score, 1.0]
+                # Binding evidence and intrinsic mechanism are represented separately.
+                cand_attr = [1.0, 0.85, EVIDENCE_TIER_FACTORS["motif_heuristic"], 0.0, 1.0]
 
                 edge_dict[("regulatory_region", "candidate_binding", "regulator")].append((curr_reg_region_idx, reg_idx))
                 edge_attr_dict[("regulatory_region", "candidate_binding", "regulator")].append(cand_attr)
-                edge_missing_dict[("regulatory_region", "candidate_binding", "regulator")].append([False, False, False, False, False])
-                edge_tier_dict[("regulatory_region", "candidate_binding", "regulator")].append(EVIDENCE_TIER_TO_ID["experimental_other_context"])
+                edge_missing_dict[("regulatory_region", "candidate_binding", "regulator")].append([False, False, False, True, False])
+                edge_tier_dict[("regulatory_region", "candidate_binding", "regulator")].append(EVIDENCE_TIER_TO_ID["motif_heuristic"])
 
                 edge_dict[("regulator", "rev_candidate_binding", "regulatory_region")].append((reg_idx, curr_reg_region_idx))
                 edge_attr_dict[("regulator", "rev_candidate_binding", "regulatory_region")].append(cand_attr)
-                edge_missing_dict[("regulator", "rev_candidate_binding", "regulatory_region")].append([False, False, False, False, False])
-                edge_tier_dict[("regulator", "rev_candidate_binding", "regulatory_region")].append(EVIDENCE_TIER_TO_ID["experimental_other_context"])
+                edge_missing_dict[("regulator", "rev_candidate_binding", "regulatory_region")].append([False, False, False, True, False])
+                edge_tier_dict[("regulator", "rev_candidate_binding", "regulatory_region")].append(EVIDENCE_TIER_TO_ID["motif_heuristic"])
 
         # Gene-level edges
         # Population expresses gene & rev
         edge_dict[("population", "expresses_gene", "gene")].append((0, g_idx))
         edge_attr_dict[("population", "expresses_gene", "gene")].append([1.0, 0.0, 0.10, 1.0])
-        edge_missing_dict[("population", "expresses_gene", "gene")].append([False, True, False, False])
-        edge_tier_dict[("population", "expresses_gene", "gene")].append(EVIDENCE_TIER_TO_ID["observed_reference"])
+        edge_missing_dict[("population", "expresses_gene", "gene")].append([True, True, False, False])
+        edge_tier_dict[("population", "expresses_gene", "gene")].append(EVIDENCE_TIER_TO_ID["prior_only"])
 
         edge_dict[("gene", "rev_expresses_gene", "population")].append((g_idx, 0))
         edge_attr_dict[("gene", "rev_expresses_gene", "population")].append([1.0, 0.0, 0.10, 1.0])
-        edge_missing_dict[("gene", "rev_expresses_gene", "population")].append([False, True, False, False])
-        edge_tier_dict[("gene", "rev_expresses_gene", "population")].append(EVIDENCE_TIER_TO_ID["observed_reference"])
+        edge_missing_dict[("gene", "rev_expresses_gene", "population")].append([True, True, False, False])
+        edge_tier_dict[("gene", "rev_expresses_gene", "population")].append(EVIDENCE_TIER_TO_ID["prior_only"])
 
         # CPA factor modulates APA
         for c_idx, csym in enumerate(cpa_symbols):
@@ -456,13 +458,13 @@ def build_preassembled_regulatory_prior_graph(
     for r_idx in range(n_regs):
         edge_dict[("population", "expresses_regulator", "regulator")].append((0, r_idx))
         edge_attr_dict[("population", "expresses_regulator", "regulator")].append([1.0, 0.0, 0.10, 1.0])
-        edge_missing_dict[("population", "expresses_regulator", "regulator")].append([False, True, False, False])
-        edge_tier_dict[("population", "expresses_regulator", "regulator")].append(EVIDENCE_TIER_TO_ID["observed_reference"])
+        edge_missing_dict[("population", "expresses_regulator", "regulator")].append([True, True, False, False])
+        edge_tier_dict[("population", "expresses_regulator", "regulator")].append(EVIDENCE_TIER_TO_ID["prior_only"])
 
         edge_dict[("regulator", "rev_expresses_regulator", "population")].append((r_idx, 0))
         edge_attr_dict[("regulator", "rev_expresses_regulator", "population")].append([1.0, 0.0, 0.10, 1.0])
-        edge_missing_dict[("regulator", "rev_expresses_regulator", "population")].append([False, True, False, False])
-        edge_tier_dict[("regulator", "rev_expresses_regulator", "population")].append(EVIDENCE_TIER_TO_ID["observed_reference"])
+        edge_missing_dict[("regulator", "rev_expresses_regulator", "population")].append([True, True, False, False])
+        edge_tier_dict[("regulator", "rev_expresses_regulator", "population")].append(EVIDENCE_TIER_TO_ID["prior_only"])
 
     # -------------------------------------------------------------
     # Populate stores in HeteroData
@@ -471,6 +473,7 @@ def build_preassembled_regulatory_prior_graph(
     data["pas"].x_missing_mask = torch.tensor(pas_missing_rows, dtype=torch.bool)
     data["pas"].node_ids = pas_node_ids
     data["pas"].region_types = pas_region_types
+    data["pas"].pas_site_class = torch.tensor(pas_site_classes, dtype=torch.int64)
 
     data["utr_isoform"].x = torch.tensor(iso_rows, dtype=torch.float32)
     data["utr_isoform"].x_missing_mask = torch.tensor(iso_missing_rows, dtype=torch.bool)

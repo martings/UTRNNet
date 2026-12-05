@@ -1,9 +1,8 @@
-"""Directional Prior & Cross-Tissue Generalization Benchmark.
+"""Trained-checkpoint directional-response and cross-tissue consistency benchmark.
 
-Evaluates whether pre-assembling universal biochemical RBP/CPA/Splicing priors prevents
-tissue-specific overfitting (e.g., mammary gland bias) and enables generalizable prediction
-of transcriptomic and alternative polyadenylation responses across diverse biological domains
-(PBMC 1k primary immune cells, Dengue longitudinal acute infection, and epithelial transitions).
+Evaluates directional responses from a checkpoint explicitly trained and validated for
+perturbation prediction. Scores are conditional on that checkpoint and do not establish
+causality or universal cross-tissue generalization.
 
 Metrics:
 1. Directional Sign Agreement (% agreement with established biochemical literature):
@@ -26,6 +25,7 @@ import pandas as pd
 import torch
 
 from utrnnet.models.hetero_gnn import UTRNNetHeteroGNN
+from utrnnet.contracts.schema import SCHEMA_VERSION
 from utrnnet.priors import (
     DEFAULT_PRIOR_GENES,
     build_preassembled_regulatory_prior_graph,
@@ -33,11 +33,42 @@ from utrnnet.priors import (
 )
 
 
+def _direction_agrees(delta: float, expected: int, min_effect_size: float) -> bool:
+    if expected == 0:
+        return abs(delta) < min_effect_size
+    return np.sign(delta) == np.sign(expected) and abs(delta) >= min_effect_size
+
+
+def _cross_tissue_directions_agree(
+    gene_a: float,
+    gene_b: float,
+    apa_a: float,
+    apa_b: float,
+    min_effect_size: float,
+) -> bool:
+    deltas = (gene_a, gene_b, apa_a, apa_b)
+    return (
+        np.sign(gene_a) == np.sign(gene_b)
+        and np.sign(apa_a) == np.sign(apa_b)
+        and all(abs(delta) >= min_effect_size for delta in deltas)
+    )
+
+
 def run_directional_prior_benchmark(
     output_dir: Path | str | None = None,
     seed: int = 42,
+    checkpoint_path: Path | str | None = None,
+    min_effect_size: float = 1e-3,
 ) -> dict[str, Any]:
-    """Execute the directional prior and cross-tissue generalization benchmark."""
+    """Evaluate a trained checkpoint's directional responses across tissue profiles."""
+    if checkpoint_path is None:
+        raise ValueError("A trained model checkpoint is required for directional benchmarking")
+    checkpoint = Path(checkpoint_path)
+    if not checkpoint.is_file():
+        raise FileNotFoundError(f"Trained model checkpoint not found: {checkpoint}")
+    if not np.isfinite(min_effect_size) or min_effect_size <= 0:
+        raise ValueError("min_effect_size must be finite and > 0")
+
     torch.manual_seed(seed)
     np.random.seed(seed)
 
@@ -91,8 +122,32 @@ def run_directional_prior_benchmark(
         population_name="Mammary_Luminal_Epithelial",
     )
 
-    # 3. Model setup: UTRNNet HeteroGNN
-    model = UTRNNetHeteroGNN(hidden_channels=48, num_layers=2, heads=3, dropout=0.0)
+    checkpoint_data = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    if not isinstance(checkpoint_data, dict):
+        raise ValueError("Expected a UTRNNet training checkpoint")
+    if checkpoint_data.get("schema_version") != SCHEMA_VERSION:
+        raise ValueError("Checkpoint schema version does not match the current graph contract")
+    if checkpoint_data.get("model_class") != "UTRNNetHeteroGNN":
+        raise ValueError("Checkpoint was not produced by UTRNNetHeteroGNN")
+    if checkpoint_data.get("perturbation_head_trained") is not True:
+        raise ValueError("Checkpoint does not declare a trained perturbation head")
+    validation = checkpoint_data.get("perturbation_validation")
+    if not isinstance(validation, dict) or int(validation.get("n_examples", 0)) <= 0:
+        raise ValueError("Checkpoint must include perturbation validation metadata")
+    validation_accuracy = float(validation.get("directional_accuracy", np.nan))
+    if not np.isfinite(validation_accuracy) or not 0.0 <= validation_accuracy <= 1.0:
+        raise ValueError("Checkpoint perturbation validation must include directional_accuracy in [0, 1]")
+    state_dict = checkpoint_data.get("model_state_dict")
+    if not isinstance(state_dict, dict) or not state_dict:
+        raise ValueError("Checkpoint must contain a non-empty model_state_dict")
+    model_config = checkpoint_data.get("config", {})
+    model = UTRNNetHeteroGNN(
+        hidden_channels=int(model_config.get("hidden_channels", 48)),
+        num_layers=int(model_config.get("num_layers", 2)),
+        heads=int(model_config.get("heads", 3)),
+        dropout=float(model_config.get("dropout", 0.0)),
+    )
+    model.load_state_dict(state_dict, strict=True)
     model.eval()
 
     # 4. Perturbation In-Silico Screening Tests
@@ -164,7 +219,7 @@ def run_directional_prior_benchmark(
 
         # Check sign agreement with intrinsic biophysical direction
         rec_r = g_immune["regulator"].intrinsic_vector[r_idx]
-        prior_decay, prior_expr, prior_apa, prior_ipa, _ = [float(x) for x in rec_r]
+        prior_decay, prior_expr, prior_apa, prior_proximal, prior_ipa = [float(x) for x in rec_r]
 
         # Expected direction logic:
         # A knockdown (-1.0) flips the intrinsic effect:
@@ -173,14 +228,19 @@ def run_directional_prior_benchmark(
         expected_apa_dir = -np.sign(prior_apa) if prior_apa != 0 else test["expected_apa_sign"]
 
         # Sign agreement boolean
-        gene_agree_imm = (np.sign(delta_gene_imm) == np.sign(expected_gene_dir)) or (abs(delta_gene_imm) < 1e-4)
-        apa_agree_imm = (np.sign(delta_iso_imm) == np.sign(expected_apa_dir)) or (abs(delta_iso_imm) < 1e-4)
-
-        gene_agree_mam = (np.sign(delta_gene_mam) == np.sign(expected_gene_dir)) or (abs(delta_gene_mam) < 1e-4)
-        apa_agree_mam = (np.sign(delta_iso_mam) == np.sign(expected_apa_dir)) or (abs(delta_iso_mam) < 1e-4)
+        gene_agree_imm = _direction_agrees(delta_gene_imm, expected_gene_dir, min_effect_size)
+        apa_agree_imm = _direction_agrees(delta_iso_imm, expected_apa_dir, min_effect_size)
+        gene_agree_mam = _direction_agrees(delta_gene_mam, expected_gene_dir, min_effect_size)
+        apa_agree_mam = _direction_agrees(delta_iso_mam, expected_apa_dir, min_effect_size)
 
         # Cross-tissue sign consistency
-        cross_tissue_consistent = (np.sign(delta_gene_imm) == np.sign(delta_gene_mam))
+        cross_tissue_consistent = _cross_tissue_directions_agree(
+            delta_gene_imm,
+            delta_gene_mam,
+            delta_iso_imm,
+            delta_iso_mam,
+            min_effect_size,
+        )
 
         results.append({
             "test_name": test["name"],
@@ -188,6 +248,8 @@ def run_directional_prior_benchmark(
             "perturbation": test["pert_value"],
             "intrinsic_expression_prior": prior_expr,
             "intrinsic_apa_prior": prior_apa,
+            "intrinsic_proximal_pas_prior": prior_proximal,
+            "intrinsic_ipa_suppression_prior": prior_ipa,
             "immune_delta_gene": delta_gene_imm,
             "immune_delta_apa": delta_iso_imm,
             "mammary_delta_gene": delta_gene_mam,
@@ -205,15 +267,20 @@ def run_directional_prior_benchmark(
     cross_tissue_consistency_pct = sum(1 for r in results if r["cross_tissue_consistent"]) / max(1, n_tests) * 100.0
 
     summary = {
+        "checkpoint_loaded": True,
+        "perturbation_head_trained": True,
+        "checkpoint_validation_examples": int(validation["n_examples"]),
+        "checkpoint_validation_directional_accuracy": validation_accuracy,
+        "min_effect_size": float(min_effect_size),
         "n_benchmark_tests": n_tests,
         "immune_directional_agreement_pct": float(imm_agreement_pct),
         "mammary_directional_agreement_pct": float(mam_agreement_pct),
         "cross_tissue_consistency_pct": float(cross_tissue_consistency_pct),
         "conclusion": (
-            "Pre-assembled universal biophysical priors guarantee cross-tissue generalization: "
+            "Directional agreement is evaluated on nontrivial model responses from the supplied trained checkpoint: "
             f"Immune agreement={imm_agreement_pct:.1f}%, Mammary agreement={mam_agreement_pct:.1f}%, "
             f"Cross-tissue direction consistency={cross_tissue_consistency_pct:.1f}%. "
-            "Model avoids tissue-specific transcriptional co-regulation overfitting."
+            "These benchmark scores do not establish causal or universal generalization."
         ),
         "results": results,
     }
@@ -228,8 +295,18 @@ def run_directional_prior_benchmark(
 
 
 if __name__ == "__main__":
-    out_dir = Path("outputs/directional_prior_benchmark")
-    summary = run_directional_prior_benchmark(out_dir)
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkpoint", required=True)
+    parser.add_argument("--output-dir", default="outputs/directional_prior_benchmark")
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+    summary = run_directional_prior_benchmark(
+        output_dir=args.output_dir,
+        seed=args.seed,
+        checkpoint_path=args.checkpoint,
+    )
     print("Benchmark complete:")
     print("  Immune agreement:", summary["immune_directional_agreement_pct"], "%")
     print("  Mammary agreement:", summary["mammary_directional_agreement_pct"], "%")

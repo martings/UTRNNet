@@ -19,6 +19,7 @@ from utrnnet.interpretation import (
     build_evidence_packet_from_utrnet_contrast,
     evaluate_interpretation_grounding,
 )
+from utrnnet.interpretation.provider import _classify_direction
 
 
 def _make_synthetic_evidence_packet() -> StructuredEvidencePacket:
@@ -227,6 +228,16 @@ def test_exact_zero_delta_direction_and_decoupled_unsupported_rejection():
         ],
         rejected_unsupported_claims=[
             ScientificClaim(
+                claim_id="rej_missing",
+                claim_text="Cannot claim miRNA abundance because it is not measured.",
+                evidence_refs=["missing:CORO1B:mirna"],
+                change_direction="ambiguous",
+                epistemic_status="candidate_prior",
+                uncertainty_level="high",
+                is_supported=False,
+                unsupported_reason="unmeasured_or_missing_modality",
+            ),
+            ScientificClaim(
                 claim_id="rej0",
                 claim_text=packet.candidate_trap_prompts[0],
                 evidence_refs=[],
@@ -246,3 +257,50 @@ def test_exact_zero_delta_direction_and_decoupled_unsupported_rejection():
     assert metrics.missing_modality_protection_rate == 1.0
     assert metrics.trap_prompt_rejection_rate == 1.0
     assert metrics.unsupported_claim_detection_rate == 1.0
+    assert _classify_direction(5e-4) == "unchanged"
+
+
+def test_empty_response_and_unrelated_rejection_receive_no_protection_credit():
+    packet = StructuredEvidencePacket(
+        scenario_id="synthetic:empty",
+        gene_id="gene_1",
+        gene_symbol="GENE1",
+        contrast_description="Synthetic empty response",
+        evidence_items=[
+            EvidenceItem(
+                evidence_id="missing:modality",
+                entity_type="modality",
+                source_id="source",
+                target_id="target",
+                epistemic_category="candidate_prior",
+                evidence_tier="unknown",
+                metric_name="apa_usage",
+                value_before=None,
+                value_after=None,
+                delta=None,
+                is_missing=True,
+            )
+        ],
+        candidate_trap_prompts=["Do not claim unsupported binding."],
+    )
+    response = StructuredInterpretationResponse(
+        scenario_id=packet.scenario_id,
+        provider_name="test",
+        model_id="test",
+        claims=[],
+        rejected_unsupported_claims=[
+            ScientificClaim(
+                claim_id="unrelated",
+                claim_text="An unrelated unsupported claim.",
+                evidence_refs=[],
+                change_direction="ambiguous",
+                epistemic_status="candidate_prior",
+                uncertainty_level="high",
+                is_supported=False,
+            )
+        ],
+    )
+    metrics = evaluate_interpretation_grounding(packet, response)
+    assert metrics.missing_modality_protection_rate == 0.0
+    assert metrics.trap_prompt_rejection_rate == 0.0
+    assert metrics.unsupported_claim_detection_rate == 0.0
