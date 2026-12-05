@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from utrnnet.contracts.schema import validate_cell_regulatory_state
+from utrnnet.graphs import load_hetero_data, save_hetero_data
 from utrnnet.models.hetero_gnn import UTRNNetHeteroGNN
 from utrnnet.priors import (
     DEFAULT_PRIOR_GENES,
@@ -274,3 +275,21 @@ def test_directional_prior_agreement_and_perturbation():
     deltas_zfp36 = model.predict_perturbation_delta(g, pert_zfp36)
     assert "gene" in deltas_zfp36
     assert "utr_isoform" in deltas_zfp36
+
+
+def test_preassembled_prior_graph_lossless_serialization_roundtrip(tmp_path: Path):
+    """Verify save_hetero_data/load_hetero_data preserves prior attributes losslessly."""
+    g = build_preassembled_regulatory_prior_graph(seed=42)
+    out_path = tmp_path / "prior.pt"
+    save_hetero_data(g, out_path)
+    reloaded = load_hetero_data(out_path)
+
+    assert reloaded.is_preassembled_prior is True
+    assert torch.allclose(reloaded["regulator"].intrinsic_vector, g["regulator"].intrinsic_vector)
+    assert torch.equal(reloaded["pas"].pas_site_class, g["pas"].pas_site_class)
+    assert torch.equal(reloaded["utr_isoform"].span_status_code, g["utr_isoform"].span_status_code)
+    assert reloaded["gene"].gene_symbols == g["gene"].gene_symbols
+    assert reloaded["regulator"].regulator_symbols == g["regulator"].regulator_symbols
+    assert reloaded["regulator"].functional_classes == g["regulator"].functional_classes
+    assert reloaded["cpa_factor"].cpa_symbols == g["cpa_factor"].cpa_symbols
+    assert reloaded["pas"].region_types == g["pas"].region_types

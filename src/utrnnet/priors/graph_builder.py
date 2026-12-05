@@ -152,6 +152,7 @@ def build_preassembled_regulatory_prior_graph(
 
     data["regulator"].x = torch.from_numpy(reg_x)
     data["regulator"].x_missing_mask = torch.from_numpy(reg_missing)
+    data["regulator"].feature_names = list(NODE_FEATURE_SCHEMAS["regulator"])
     data["regulator"].node_ids = reg_node_ids
     data["regulator"].regulator_symbols = reg_symbols
     data["regulator"].functional_classes = reg_classes
@@ -177,6 +178,7 @@ def build_preassembled_regulatory_prior_graph(
 
     data["cpa_factor"].x = torch.from_numpy(cpa_x)
     data["cpa_factor"].x_missing_mask = torch.from_numpy(cpa_missing)
+    data["cpa_factor"].feature_names = list(NODE_FEATURE_SCHEMAS["cpa_factor"])
     data["cpa_factor"].node_ids = cpa_node_ids
     data["cpa_factor"].cpa_symbols = cpa_symbols
 
@@ -210,6 +212,7 @@ def build_preassembled_regulatory_prior_graph(
 
     data["gene"].x = torch.from_numpy(gene_x)
     data["gene"].x_missing_mask = torch.from_numpy(gene_missing)
+    data["gene"].feature_names = list(NODE_FEATURE_SCHEMAS["gene"])
     data["gene"].node_ids = gene_node_ids
     data["gene"].gene_symbols = gene_symbols
 
@@ -227,6 +230,7 @@ def build_preassembled_regulatory_prior_graph(
     pop_x[0, 4] = 0.69
     data["population"].x = torch.from_numpy(pop_x)
     data["population"].x_missing_mask = torch.from_numpy(pop_missing)
+    data["population"].feature_names = list(NODE_FEATURE_SCHEMAS["population"])
     data["population"].node_ids = ["population:universal_reference"]
 
     # -------------------------------------------------------------
@@ -471,19 +475,23 @@ def build_preassembled_regulatory_prior_graph(
     # -------------------------------------------------------------
     data["pas"].x = torch.tensor(pas_rows, dtype=torch.float32)
     data["pas"].x_missing_mask = torch.tensor(pas_missing_rows, dtype=torch.bool)
+    data["pas"].feature_names = list(NODE_FEATURE_SCHEMAS["pas"])
     data["pas"].node_ids = pas_node_ids
     data["pas"].region_types = pas_region_types
     data["pas"].pas_site_class = torch.tensor(pas_site_classes, dtype=torch.int64)
 
     data["utr_isoform"].x = torch.tensor(iso_rows, dtype=torch.float32)
     data["utr_isoform"].x_missing_mask = torch.tensor(iso_missing_rows, dtype=torch.bool)
+    data["utr_isoform"].feature_names = list(NODE_FEATURE_SCHEMAS["utr_isoform"])
     data["utr_isoform"].node_ids = iso_node_ids
     data["utr_isoform"].ambiguity_code = torch.zeros(len(iso_rows), dtype=torch.int64)
+    data["utr_isoform"].ambiguity_labels = ["unique"] * len(iso_rows)
     data["utr_isoform"].is_unresolved_mask = torch.zeros(len(iso_rows), dtype=torch.bool)
-    data["utr_isoform"].span_code = torch.zeros(len(iso_rows), dtype=torch.int64)
+    data["utr_isoform"].span_status_code = torch.zeros(len(iso_rows), dtype=torch.int64)
 
     data["regulatory_region"].x = torch.tensor(reg_region_rows, dtype=torch.float32)
     data["regulatory_region"].x_missing_mask = torch.tensor(reg_region_missing_rows, dtype=torch.bool)
+    data["regulatory_region"].feature_names = list(NODE_FEATURE_SCHEMAS["regulatory_region"])
     data["regulatory_region"].node_ids = reg_region_node_ids
 
     # Populate edges
@@ -515,6 +523,8 @@ def build_preassembled_regulatory_prior_graph(
         data[etype].evidence_tier_labels = labels
         data[etype].is_candidate_only = cand_mask
         data[etype].edge_category = cat
+        data[etype].feature_names = list(EDGE_FEATURE_SCHEMAS[cat])
+        data[etype].uses_target_expression = False
 
     # Schema validation gate
     report = validate_cell_regulatory_state(data)
