@@ -30,6 +30,8 @@ ModalityType = Literal[
     "chromatin_accessibility",
     "protein_abundance",
     "functional_pathways",
+    "endogenous_mirna_abundance",
+    "continuous_timecourse",
 ]
 MODALITY_TYPES = frozenset({
     "gene_expression",
@@ -38,6 +40,8 @@ MODALITY_TYPES = frozenset({
     "chromatin_accessibility",
     "protein_abundance",
     "functional_pathways",
+    "endogenous_mirna_abundance",
+    "continuous_timecourse",
 })
 
 PerturbationTargetType = Literal[

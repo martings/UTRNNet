@@ -247,16 +247,19 @@ def run_domain_compatibility_benchmark(
     genes = list(ref_lovo.keys())
     scrambled_vals = rng.permutation(list(ref_lovo.values()))
     scrambled_expr = {g: float(v) for g, v in zip(genes, scrambled_vals)}
-    neg_assess = evaluate_domain_compatibility(
-        scrambled_expr,
-        target_pops["PBMC_Classical_monocytes"],
-        reference_context="NegativeControl:Scrambled_Profile",
-        target_context="Target:PBMC_Classical_monocytes",
-    )
-    assessments.append(neg_assess)
+    if target_pops["PBMC_Classical_monocytes"]:
+        neg_assess = evaluate_domain_compatibility(
+            scrambled_expr,
+            target_pops["PBMC_Classical_monocytes"],
+            reference_context="NegativeControl:Scrambled_Profile",
+            target_context="Target:PBMC_Classical_monocytes",
+        )
+        assessments.append(neg_assess)
 
     # Summary statistics
     total_evals = len(assessments)
+    if not total_evals:
+        raise ValueError("No target population profiles available for compatibility assessment")
     ood_count = sum(1 for a in assessments if a.is_out_of_domain)
     in_domain_count = total_evals - ood_count
     mean_score = float(np.mean([a.functional_compatibility_score for a in assessments]))

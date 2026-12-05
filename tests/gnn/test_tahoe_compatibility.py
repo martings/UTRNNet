@@ -1,6 +1,8 @@
 """Tests for Tahoe domain compatibility assessment and out-of-domain safeguard assertions."""
 from __future__ import annotations
 
+import pytest
+
 from utrnnet.tahoe import (
     REFERENCE_FUNCTIONAL_PROGRAMS,
     evaluate_domain_compatibility,
@@ -57,7 +59,11 @@ def test_shared_gene_overlap_uses_jaccard_union():
     assert assessment.shared_gene_jaccard == 0.75
 
 
-def test_run_domain_compatibility_benchmark_with_local_fixtures(tmp_path):
+@pytest.mark.parametrize(
+    ("include_monocytes", "include_targets"),
+    [(True, True), (False, True), (False, False)],
+)
+def test_run_domain_compatibility_benchmark_with_local_fixtures(tmp_path, include_monocytes, include_targets):
     """Exercise benchmark input loading with portable synthetic fixtures."""
     import pandas as pd
 
@@ -70,10 +76,12 @@ def test_run_domain_compatibility_benchmark_with_local_fixtures(tmp_path):
     pbmc1k = tmp_path / "pbmc"
     gene_dir = pbmc1k / "ENSG00000000001"
     gene_dir.mkdir(parents=True)
-    for celltype in ("Classical monocytes", "CD16+ NK cells"):
-        pd.DataFrame(
-            {"celltype_corrected": [celltype], "total_gene_umi": [10.0]}
-        ).to_csv(gene_dir / "apa_profiles.csv", index=False)
+    celltypes = ["CD16+ NK cells"] if include_targets else []
+    if include_monocytes:
+        celltypes.append("Classical monocytes")
+    pd.DataFrame(
+        {"celltype_corrected": celltypes, "total_gene_umi": [10.0] * len(celltypes)}
+    ).to_csv(gene_dir / "apa_profiles.csv", index=False)
 
     all_genes = list(dict.fromkeys(
         gene
@@ -87,15 +95,31 @@ def test_run_domain_compatibility_benchmark_with_local_fixtures(tmp_path):
         for group in ("DF", "DHF")
         for i, gene in enumerate(all_genes)
     ]
-    pd.DataFrame(dengue_rows).to_csv(dengue_tsv, sep="\t", index=False)
+    pd.DataFrame(
+        dengue_rows if include_targets else [],
+        columns=["celltype", "group", "gene", "mean_expr"],
+    ).to_csv(dengue_tsv, sep="\t", index=False)
 
+    if not include_targets:
+        with pytest.raises(ValueError, match="No target population profiles"):
+            run_domain_compatibility_benchmark(
+                gene_metadata_path=gene_meta,
+                pbmc1k_dir=pbmc1k,
+                dengue_tsv=dengue_tsv,
+                output_dir=tmp_path / "test_out",
+            )
+        return
     res = run_domain_compatibility_benchmark(
         gene_metadata_path=gene_meta,
         pbmc1k_dir=pbmc1k,
         dengue_tsv=dengue_tsv,
         output_dir=tmp_path / "test_out",
     )
-    assert res["total_evaluations"] >= 20
+    assert res["total_evaluations"] == (21 if include_monocytes else 17)
+    assert any(
+        a["reference_context"] == "NegativeControl:Scrambled_Profile"
+        for a in res["assessments"]
+    ) is include_monocytes
     assert res["synthetic_calibration_only"] is True
     assert "not Tahoe-100M" in res["reference_profile_source"]
     assert (tmp_path / "test_out" / "domain_compatibility_benchmark_results.json").exists()

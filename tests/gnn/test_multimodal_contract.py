@@ -55,6 +55,7 @@ def test_pbmc_conversion_to_multimodal_regulatory_state(tmp_path: Path):
     assert "gene_expression" in state.modalities
     assert "apa_usage" in state.modalities
     assert "endogenous_mirna_abundance" in state.declared_missing_modalities
+    assert "continuous_timecourse" in state.declared_missing_modalities
     assert validate_multimodal_regulatory_state(state)
 
 
