@@ -58,12 +58,13 @@ Scores expose usage, model weight, motif presence, accessibility, evidence facto
 
 ## Repository layout
 
-- `src/scpolaseq_utrnet/`: typed ingestion, isoform, evidence, folding, graph and visualization modules.
-- `configs/pbmc1k.yaml`: reproducible local input configuration.
+- `src/utrnnet/`: typed PyG graph adapter (`graphs/`), data & APA metric contracts (`contracts/`), heterogeneous GNN encoder and perturbation scaffold (`models/`), pre-assembled RBP/CPA/IPA biophysical priors (`priors/`), exploratory Tahoe compatibility guard (`tahoe/`), training/evaluation (`training/`, `evaluation/`), and structured interpretation grounding (`interpretation/`).
+- `src/scpolaseq_utrnet/`: preserved upstream typed ingestion, isoform, evidence, folding, graph and visualization modules.
+- `configs/pbmc1k.yaml`, `configs/gnn/`: reproducible local input configurations and GNN benchmark specifications.
 - `resources/are_motifs.tsv`: two checksum-pinned ATtRACT records with PubMed, assay and context columns; [resource notes](docs/REGULATORY_RESOURCES.md).
 - `resources/mirgenedb3_hsa_mature.fa`: checksum-pinned human mature miRNA sequences for seed-only site predictions.
-- `examples/make_fixture.py`, `tests/`: synthetic demonstration and integration checks.
+- `examples/make_fixture.py`, `scripts/`, `tests/`, `tests/gnn/`: synthetic demonstration, benchmark runners, and unit/integration test suites.
 - `docs/`: prior-run inventory, data contract, scientific model, current PBMC validation, and reprocessing backlog.
 - `.agents/skills/`: seven task-specific scientific and engineering skills.
 
-No large datasets, reference FASTA/GTF, BAMs, private configuration or credentials belong in Git.
+No large datasets, reference FASTA/GTF, BAMs, private configuration or credentials belong in Git. Locally generated release artifacts (such as `outputs/huggingface_priors_bundle/`) are built on demand via `utrnnet.priors.create_huggingface_prior_bundle()` and intentionally excluded from Git via `.gitignore`.

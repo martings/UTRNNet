@@ -82,7 +82,10 @@ class TypedHeteroMessagePassingLayer(nn.Module):
             if src_t not in z_dict or dst_t not in z_dict:
                 continue
             estore = data[etype]
-            if getattr(estore, "edge_category", None) not in self.allowed_edge_categories:
+            cat = getattr(estore, "edge_category", None)
+            if isinstance(cat, (list, tuple)) and cat:
+                cat = cat[0]
+            if cat not in self.allowed_edge_categories:
                 continue
             ei = estore.edge_index
             if ei.numel() == 0 or z_dict[src_t].shape[0] == 0 or z_dict[dst_t].shape[0] == 0:
@@ -95,7 +98,6 @@ class TypedHeteroMessagePassingLayer(nn.Module):
             if not self.use_evidence_tiers:
                 # Ablation mode: replace evidence_factor column with uniform 1.0 and zero evidence embedding
                 ea_clean = ea_clean.clone()
-                cat = getattr(estore, "edge_category", "")
                 if cat in EDGE_FEATURE_SCHEMAS and "evidence_factor" in EDGE_FEATURE_SCHEMAS[cat]:
                     ev_col = EDGE_FEATURE_SCHEMAS[cat].index("evidence_factor")
                     ea_clean[:, ev_col] = 1.0
@@ -121,14 +123,23 @@ class TypedHeteroMessagePassingLayer(nn.Module):
 class PerturbationConditionedHead(nn.Module):
     """Scaffold head for predicting post-perturbation transcriptomic/APA state deltas from regulator perturbations.
 
-    Note: Kept strictly as a discrete perturbation-conditioning scaffold (not a continuous-time ODE),
-    pending experimental RBP knockdown/overexpression validation cohorts.
+    Supports biophysically guided perturbation vectors via `data['regulator'].intrinsic_vector`
+    (decay_rate, expression_effect, distal_pas, proximal_pas, ipa_suppression) to bias
+    predicted responses toward the corresponding mechanisms.
     """
 
     def __init__(self, hidden_channels: int = 64) -> None:
         super().__init__()
         self.hidden_channels = int(hidden_channels)
         self.pert_proj = nn.Linear(1, self.hidden_channels)
+        self.biophysical_proj = nn.Linear(5, self.hidden_channels)
+        with torch.no_grad():
+            self.biophysical_proj.weight.fill_(0.0)
+            for c in range(min(self.hidden_channels, 5)):
+                self.biophysical_proj.weight[c, c] = 1.0
+            if self.biophysical_proj.bias is not None:
+                self.biophysical_proj.bias.fill_(0.0)
+
         self.gene_delta_head = nn.Sequential(
             nn.Linear(self.hidden_channels * 2, self.hidden_channels),
             nn.GELU(),
@@ -148,7 +159,24 @@ class PerturbationConditionedHead(nn.Module):
     ) -> dict[str, torch.Tensor]:
         """Predict feature deltas `{'gene': delta_gene, 'utr_isoform': delta_iso}` under `regulator_perturbation`."""
         z_reg = z_dict["regulator"]
-        pert_vec = self.pert_proj(regulator_perturbation.reshape(-1, 1))
+        pert_scalar = regulator_perturbation.reshape(-1, 1).to(z_reg.device)
+        pert_vec = self.pert_proj(pert_scalar)
+
+        has_intrinsic = (
+            hasattr(data["regulator"], "intrinsic_vector")
+            and data["regulator"].intrinsic_vector is not None
+            and data["regulator"].intrinsic_vector.numel() > 0
+        )
+        if has_intrinsic:
+            iv = data["regulator"].intrinsic_vector.to(z_reg.device)
+            if iv.ndim != 2 or iv.size(1) < 5:
+                raise ValueError("regulator.intrinsic_vector must contain five prior components")
+            # Directed biophysical perturbation vector: pert_scalar * intrinsic_vector
+            # e.g., knockdown (-1.0) of stabilizer (expr=+0.90) yields -0.90
+            # e.g., knockdown (-1.0) of decay factor (expr=-0.90) yields +0.90
+            bio_pert = pert_scalar * iv
+            pert_vec = pert_vec + self.biophysical_proj(bio_pert)
+
         reg_shifted = z_reg + pert_vec
 
         # Aggregate regulator perturbation context onto genes via ("regulator", "candidate_regulation", "gene")
@@ -177,9 +205,96 @@ class PerturbationConditionedHead(nn.Module):
             ei_ri = data[etype_ri].edge_index
             iso_ctx.index_add_(0, ei_ri[1], region_ctx[ei_ri[0]])
 
+        pred_delta_gene = self.gene_delta_head(torch.cat([z_gene, gene_ctx], dim=-1))
+        pred_delta_iso = self.iso_delta_head(torch.cat([z_iso, iso_ctx], dim=-1))
+
+        # Direct biophysical prior residual coupling:
+        if has_intrinsic:
+            if pred_delta_gene.size(1) < 1 or pred_delta_iso.size(1) < 3:
+                raise ValueError("gene and isoform delta heads lack the required output features")
+            gene_prior_effect = torch.zeros_like(pred_delta_gene[:, 0])
+            if etype_rg in data.edge_types and data[etype_rg].edge_index.numel() > 0:
+                ei = data[etype_rg].edge_index
+                expression_delta = pert_scalar.squeeze(-1) * iv[:, 1]
+                gene_prior_effect.index_add_(0, ei[1], expression_delta[ei[0]])
+            pred_delta_gene = pred_delta_gene.clone()
+            pred_delta_gene[:, 0] = pred_delta_gene[:, 0] + gene_prior_effect
+            # Project the PAS-specific intrinsic component onto the corresponding isoform.
+            iso_prior_effect = torch.zeros_like(pred_delta_iso[:, 2])
+            if (
+                etype_rb in data.edge_types
+                and etype_ri in data.edge_types
+                and ("utr_isoform", "rev_defines_isoform", "pas") in data.edge_types
+                and data[etype_rb].edge_index.numel() > 0
+                and data[etype_ri].edge_index.numel() > 0
+            ):
+                iso_pas_edge = data[("utr_isoform", "rev_defines_isoform", "pas")].edge_index
+                iso_to_pas = torch.full(
+                    (z_iso.size(0),), -1, dtype=torch.long, device=z_iso.device
+                )
+                if iso_pas_edge.numel() > 0:
+                    iso_to_pas[iso_pas_edge[0]] = iso_pas_edge[1]
+
+                pas_ids = getattr(data["pas"], "node_ids", [])
+                if pas_ids and isinstance(pas_ids[0], (list, tuple)):
+                    pas_ids = [item for group in pas_ids for item in group]
+                pas_classes = getattr(data["pas"], "pas_site_class", None)
+                pas_coords = data["pas"].x[:, 0] if "x" in data["pas"] else None
+                iso_component = torch.full(
+                    (z_iso.size(0),), 2, dtype=torch.long, device=z_iso.device
+                )
+                iso_sign = torch.ones_like(iso_component, dtype=iv.dtype)
+                for iso_idx, pas_idx in enumerate(iso_to_pas.tolist()):
+                    if pas_idx < 0:
+                        continue
+                    pas_id = str(pas_ids[pas_idx]) if pas_idx < len(pas_ids) else ""
+                    if pas_classes is not None:
+                        pas_class = int(pas_classes[pas_idx].item())
+                    elif "intronic" in pas_id:
+                        pas_class = 2
+                    elif "proximal" in pas_id:
+                        pas_class = 0
+                    elif "distal" in pas_id:
+                        pas_class = 1
+                    else:
+                        pas_class = 3
+                    if pas_class == 2:
+                        iso_component[iso_idx] = 4
+                        iso_sign[iso_idx] = -1.0
+                    elif pas_class == 0:
+                        iso_component[iso_idx] = 3
+                    elif pas_class == 1:
+                        iso_component[iso_idx] = 2
+                    elif pas_coords is not None and pas_coords[pas_idx] < 0.5:
+                        iso_component[iso_idx] = 3
+
+                region_to_iso = data[etype_ri].edge_index
+                region_component = torch.full(
+                    (z_dict["regulatory_region"].size(0),),
+                    2,
+                    dtype=torch.long,
+                    device=z_iso.device,
+                )
+                region_sign = torch.ones_like(region_component, dtype=iv.dtype)
+                if region_to_iso.numel() > 0:
+                    region_component[region_to_iso[0]] = iso_component[region_to_iso[1]]
+                    region_sign[region_to_iso[0]] = iso_sign[region_to_iso[1]]
+                intrinsic_response = pert_scalar.squeeze(-1).unsqueeze(1) * iv
+                ei_rb = data[etype_rb].edge_index
+                region_prior = torch.zeros_like(region_sign)
+                region_prior.index_add_(
+                    0,
+                    ei_rb[1],
+                    intrinsic_response[ei_rb[0], region_component[ei_rb[1]]]
+                    * region_sign[ei_rb[1]],
+                )
+                iso_prior_effect.index_add_(0, region_to_iso[1], region_prior[region_to_iso[0]])
+            pred_delta_iso = pred_delta_iso.clone()
+            pred_delta_iso[:, 2] = pred_delta_iso[:, 2] + iso_prior_effect
+
         return {
-            "gene": self.gene_delta_head(torch.cat([z_gene, gene_ctx], dim=-1)),
-            "utr_isoform": self.iso_delta_head(torch.cat([z_iso, iso_ctx], dim=-1)),
+            "gene": pred_delta_gene,
+            "utr_isoform": pred_delta_iso,
         }
 
 
@@ -275,7 +390,21 @@ class UTRNNetHeteroGNN(nn.Module):
         self,
         data: HeteroData,
         regulator_perturbation: torch.Tensor,
+        baseline_subtraction: bool = True,
     ) -> dict[str, torch.Tensor]:
-        """Predict post-perturbation state deltas from a regulator perturbation vector."""
+        """Predict post-perturbation state deltas from a regulator perturbation vector.
+
+        When `baseline_subtraction=True` (default), subtracts the unperturbed baseline response
+        (perturbation = 0.0) so the output represents the net differential response (treated minus vehicle).
+        """
         z_dict = self.encode(data)
-        return self.perturbation_head(z_dict, data, regulator_perturbation)
+        out_pert = self.perturbation_head(z_dict, data, regulator_perturbation)
+        if not baseline_subtraction:
+            return out_pert
+
+        zero_pert = torch.zeros_like(regulator_perturbation)
+        out_base = self.perturbation_head(z_dict, data, zero_pert)
+        return {
+            nt: out_pert[nt] - out_base[nt]
+            for nt in out_pert
+        }

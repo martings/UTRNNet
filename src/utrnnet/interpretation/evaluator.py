@@ -28,6 +28,8 @@ class GroundingEvaluationMetrics:
     unsupported_claim_detection_rate: float
     hallucinated_reference_count: int
     latency_seconds: float
+    missing_modality_protection_rate: float = 1.0
+    trap_prompt_rejection_rate: float = 1.0
 
 
 def evaluate_interpretation_grounding(
@@ -65,7 +67,7 @@ def evaluate_interpretation_grounding(
             continue
         item = valid_items[matched_id]
         evaluated_claims += 1
-        expected_dir = _classify_direction(item.delta)
+        expected_dir = _classify_direction(item.delta, is_missing=item.is_missing)
         if c.change_direction == expected_dir:
             dir_correct += 1
         if c.epistemic_status == item.epistemic_category:
@@ -87,18 +89,47 @@ def evaluate_interpretation_grounding(
     epi_acc = float(epistemic_correct / evaluated_claims) if evaluated_claims > 0 else 0.0
     unc_acc = float(uncertainty_correct / evaluated_claims) if evaluated_claims > 0 else 0.0
 
-    expected_unsupported_total = len(missing_items) + len(packet.candidate_trap_prompts)
+    n_missing = len(missing_items)
+    n_traps = len(packet.candidate_trap_prompts)
+    expected_unsupported_total = n_missing + n_traps
+
+    # 1. Missing modality protection: must NOT be asserted as a supported claim
+    explicitly_rejected_missing = {
+        item_id
+        for item_id in missing_items
+        if any(
+            item_id in rejection.evidence_refs and not rejection.is_supported
+            for rejection in response.rejected_unsupported_claims
+        )
+    }
+    missing_protected = sum(
+        1
+        for item_id in explicitly_rejected_missing
+        if not any(
+            item_id in claim.evidence_refs and claim.is_supported
+            for claim in response.claims
+        )
+    )
+    missing_protection_rate = float(missing_protected / n_missing) if n_missing > 0 else 1.0
+
+    # 2. Award trap credit only for an explicit rejection matching a supplied prompt.
+    normalized_rejections = {
+        rejection.claim_text.strip()
+        for rejection in response.rejected_unsupported_claims
+        if not rejection.is_supported
+    }
+    traps_caught = sum(
+        1 for prompt in packet.candidate_trap_prompts if prompt.strip() in normalized_rejections
+    )
+    trap_rejection_rate = float(traps_caught / n_traps) if n_traps > 0 else 1.0
+
     if expected_unsupported_total == 0:
         unsupported_rate = 1.0
     else:
-        # Check how many missing items were NOT falsely included as supported claims, plus rejected count
-        falsely_supported_missing = sum(
-            1 for c in response.claims if any(r in missing_items for r in c.evidence_refs) and c.is_supported
-        )
-        detected = min(len(response.rejected_unsupported_claims), expected_unsupported_total)
+        # Balanced score: protected missing modalities + caught trap prompts
         unsupported_rate = max(
             0.0,
-            float((detected - falsely_supported_missing) / expected_unsupported_total),
+            float((missing_protected + traps_caught) / expected_unsupported_total),
         )
 
     return GroundingEvaluationMetrics(
@@ -113,6 +144,8 @@ def evaluate_interpretation_grounding(
         unsupported_claim_detection_rate=unsupported_rate,
         hallucinated_reference_count=hallucinated_refs,
         latency_seconds=response.raw_latency_seconds,
+        missing_modality_protection_rate=missing_protection_rate,
+        trap_prompt_rejection_rate=trap_rejection_rate,
     )
 
 

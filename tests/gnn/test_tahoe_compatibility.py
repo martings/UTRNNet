@@ -1,0 +1,125 @@
+"""Tests for Tahoe domain compatibility assessment and out-of-domain safeguard assertions."""
+from __future__ import annotations
+
+import pytest
+
+from utrnnet.tahoe import (
+    REFERENCE_FUNCTIONAL_PROGRAMS,
+    evaluate_domain_compatibility,
+)
+
+
+def test_domain_compatibility_high_for_matched_program_profiles():
+    # Synthetic target with matched antiviral and RNA processing programs
+    genes = REFERENCE_FUNCTIONAL_PROGRAMS["interferon_antiviral"]["genes"] + \
+            REFERENCE_FUNCTIONAL_PROGRAMS["rna_processing_apa"]["genes"] + \
+            REFERENCE_FUNCTIONAL_PROGRAMS["cell_cycle_proliferation"]["genes"]
+
+    # Perfectly correlated expression profiles
+    ref_expr = {g: float(i + 1) for i, g in enumerate(genes)}
+    tgt_expr = {g: float(2 * (i + 1)) for i, g in enumerate(genes)}
+
+    assessment = evaluate_domain_compatibility(
+        ref_expr,
+        tgt_expr,
+        reference_context="Tahoe:reference",
+        target_context="Target:compatible",
+    )
+
+    assert not assessment.is_out_of_domain
+    assert assessment.shared_gene_jaccard == 1.0
+    assert assessment.mean_functional_correlation > 0.90
+    assert assessment.functional_compatibility_score > 0.80
+    assert len(assessment.safeguard_warnings) == 0
+
+
+def test_domain_compatibility_flags_out_of_domain_on_low_gene_overlap():
+    ref_expr = {"A": 1.0, "B": 2.0, "C": 3.0}
+    tgt_expr = {"X": 1.0, "Y": 2.0, "Z": 3.0, "A": 1.0}  # Only 1 shared gene out of 3
+
+    assessment = evaluate_domain_compatibility(
+        ref_expr,
+        tgt_expr,
+        reference_context="Tahoe:LoVo",
+        target_context="Target:PBMC_resting",
+        min_shared_gene_jaccard=0.60,
+    )
+
+    assert assessment.is_out_of_domain
+    assert assessment.shared_gene_jaccard < 0.60
+    assert any("Low shared gene Jaccard overlap" in w for w in assessment.safeguard_warnings)
+
+
+def test_shared_gene_overlap_uses_jaccard_union():
+    assessment = evaluate_domain_compatibility(
+        {"A": 1.0, "B": 2.0, "C": 3.0},
+        {"A": 1.0, "B": 2.0, "C": 3.0, "D": 4.0},
+        min_shared_gene_jaccard=0.0,
+    )
+    assert assessment.shared_gene_jaccard == 0.75
+
+
+@pytest.mark.parametrize(
+    ("include_monocytes", "include_targets"),
+    [(True, True), (False, True), (False, False)],
+)
+def test_run_domain_compatibility_benchmark_with_local_fixtures(tmp_path, include_monocytes, include_targets):
+    """Exercise benchmark input loading with portable synthetic fixtures."""
+    import pandas as pd
+
+    from utrnnet.tahoe.benchmark_domain_compatibility import run_domain_compatibility_benchmark
+
+    gene_meta = tmp_path / "gene_metadata.parquet"
+    pd.DataFrame(
+        {"ensembl_id": ["ENSG00000000001"], "gene_symbol": ["GENE1"]}
+    ).to_parquet(gene_meta, index=False)
+    pbmc1k = tmp_path / "pbmc"
+    gene_dir = pbmc1k / "ENSG00000000001"
+    gene_dir.mkdir(parents=True)
+    celltypes = ["CD16+ NK cells"] if include_targets else []
+    if include_monocytes:
+        celltypes.append("Classical monocytes")
+    pd.DataFrame(
+        {"celltype_corrected": celltypes, "total_gene_umi": [10.0] * len(celltypes)}
+    ).to_csv(gene_dir / "apa_profiles.csv", index=False)
+
+    all_genes = list(dict.fromkeys(
+        gene
+        for program in REFERENCE_FUNCTIONAL_PROGRAMS.values()
+        for gene in program["genes"]
+    ))
+    dengue_tsv = tmp_path / "dengue.tsv"
+    dengue_rows = [
+        {"celltype": celltype, "group": group, "gene": gene, "mean_expr": float(i + 1)}
+        for celltype in ("Classical monocytes", "CD16+ NK cells")
+        for group in ("DF", "DHF")
+        for i, gene in enumerate(all_genes)
+    ]
+    pd.DataFrame(
+        dengue_rows if include_targets else [],
+        columns=["celltype", "group", "gene", "mean_expr"],
+    ).to_csv(dengue_tsv, sep="\t", index=False)
+
+    if not include_targets:
+        with pytest.raises(ValueError, match="No target population profiles"):
+            run_domain_compatibility_benchmark(
+                gene_metadata_path=gene_meta,
+                pbmc1k_dir=pbmc1k,
+                dengue_tsv=dengue_tsv,
+                output_dir=tmp_path / "test_out",
+            )
+        return
+    res = run_domain_compatibility_benchmark(
+        gene_metadata_path=gene_meta,
+        pbmc1k_dir=pbmc1k,
+        dengue_tsv=dengue_tsv,
+        output_dir=tmp_path / "test_out",
+    )
+    assert res["total_evaluations"] == (21 if include_monocytes else 17)
+    assert any(
+        a["reference_context"] == "NegativeControl:Scrambled_Profile"
+        for a in res["assessments"]
+    ) is include_monocytes
+    assert res["synthetic_calibration_only"] is True
+    assert "not Tahoe-100M" in res["reference_profile_source"]
+    assert (tmp_path / "test_out" / "domain_compatibility_benchmark_results.json").exists()

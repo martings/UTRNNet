@@ -22,6 +22,11 @@ from .benchmark import (
     response_metrics,
     run_four_model_tahoe_benchmark,
 )
+from .functional_compatibility import (
+    REFERENCE_FUNCTIONAL_PROGRAMS,
+    DomainCompatibilityAssessment,
+    evaluate_domain_compatibility,
+)
 from .models import (
     GeneGraphDeltaPredictor,
     RegularizedMLPDeltaPredictor,
@@ -35,13 +40,16 @@ __all__ = [
     "CONTROL_DRUG",
     "DATASET_ID",
     "DATASET_REVISION",
+    "DomainCompatibilityAssessment",
     "EXPRESSION_COLUMNS",
     "GENE_COLUMNS",
     "GeneGraphDeltaPredictor",
+    "REFERENCE_FUNCTIONAL_PROGRAMS",
     "RegularizedMLPDeltaPredictor",
     "RegulatoryPriorHeteroDeltaPredictor",
     "RidgeDeltaPredictor",
     "SAMPLE_COLUMNS",
+    "evaluate_domain_compatibility",
     "expression_row_to_pairs",
     "held_out_condition_mask",
     "make_gene_map",

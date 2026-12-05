@@ -10,7 +10,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch_geometric.data import HeteroData
+from torch_geometric.data import Batch, HeteroData
 
 from utrnnet.contracts.schema import SCHEMA_VERSION
 from utrnnet.graphs.leakage import MaskedGraphBatch, apply_feature_mask_with_leakage_guard
@@ -130,7 +130,10 @@ def train_masked_reconstruction(
     # Pre-build deterministic masked batches if fixed_mask_across_epochs=True
     fixed_batches: list[MaskedGraphBatch] = []
     fixed_gpu_graphs: list[HeteroData] = []
+    combined_batch: MaskedGraphBatch | None = None
+    batched_gpu_graph: HeteroData | None = None
     if fixed_mask_across_epochs:
+        clean_gs: list[HeteroData] = []
         for idx, g in enumerate(graph_list):
             b = apply_feature_mask_with_leakage_guard(
                 g,
@@ -139,7 +142,39 @@ def train_masked_reconstruction(
                 target_node_types=cfg.target_node_types,
             )
             fixed_batches.append(b)
-            fixed_gpu_graphs.append(b.masked_data.to(dev))
+            if len(graph_list) == 1:
+                fixed_gpu_graphs.append(b.masked_data.to(dev))
+            else:
+                d = HeteroData()
+                for nt in b.masked_data.node_types:
+                    for key, value in b.masked_data[nt].items():
+                        if isinstance(value, torch.Tensor):
+                            d[nt][key] = value
+                for et in b.masked_data.edge_types:
+                    for key, value in b.masked_data[et].items():
+                        if isinstance(value, torch.Tensor) or key == "edge_category":
+                            d[et][key] = value
+                clean_gs.append(d)
+        if len(graph_list) > 1:
+            batched_gpu_graph = Batch.from_data_list(clean_gs).to(dev)
+            for et in batched_gpu_graph.edge_types:
+                cat = getattr(batched_gpu_graph[et], "edge_category", None)
+                if isinstance(cat, (list, tuple)) and cat:
+                    batched_gpu_graph[et].edge_category = cat[0]
+            comb_rmask: dict[str, torch.Tensor] = {}
+            comb_targets: dict[str, torch.Tensor] = {}
+            for nt in cfg.target_node_types:
+                rms = [b.reconstruction_mask[nt] for b in fixed_batches if nt in b.reconstruction_mask]
+                tvs = [b.target_values[nt] for b in fixed_batches if nt in b.target_values]
+                if rms and tvs:
+                    comb_rmask[nt] = torch.cat(rms, dim=0)
+                    comb_targets[nt] = torch.cat(tvs, dim=0)
+            combined_batch = MaskedGraphBatch(
+                masked_data=batched_gpu_graph,
+                reconstruction_mask=comb_rmask,
+                target_values=comb_targets,
+                sanitized_edge_types=[],
+            )
 
     loss_history: list[float] = []
     final_mae = 0.0
@@ -148,38 +183,43 @@ def train_masked_reconstruction(
     model.train()
     for epoch in range(cfg.epochs):
         optimizer.zero_grad()
-        epoch_losses: list[torch.Tensor] = []
-        epoch_maes: list[float] = []
-        type_accum: dict[str, list[float]] = {}
+        if fixed_mask_across_epochs and batched_gpu_graph is not None and combined_batch is not None:
+            pred_dict, _ = model(batched_gpu_graph)
+            total_loss, final_mae, final_per_type = compute_masked_reconstruction_loss(pred_dict, combined_batch, dev)
+        else:
+            epoch_losses: list[torch.Tensor] = []
+            epoch_maes: list[float] = []
+            type_accum: dict[str, list[float]] = {}
 
-        for idx, g in enumerate(graph_list):
-            if fixed_mask_across_epochs:
-                batch = fixed_batches[idx]
-                m_data = fixed_gpu_graphs[idx]
-            else:
-                batch = apply_feature_mask_with_leakage_guard(
-                    g,
-                    mask_ratio=cfg.mask_ratio,
-                    seed=cfg.seed + epoch * 1000 + idx,
-                    target_node_types=cfg.target_node_types,
-                )
-                m_data = batch.masked_data.to(dev)
-            pred_dict, _ = model(m_data)
-            loss, mae, per_type = compute_masked_reconstruction_loss(pred_dict, batch, dev)
-            epoch_losses.append(loss)
-            epoch_maes.append(mae)
-            for k, v in per_type.items():
-                type_accum.setdefault(k, []).append(v)
+            for idx, g in enumerate(graph_list):
+                if fixed_mask_across_epochs:
+                    batch = fixed_batches[idx]
+                    m_data = fixed_gpu_graphs[idx]
+                else:
+                    batch = apply_feature_mask_with_leakage_guard(
+                        g,
+                        mask_ratio=cfg.mask_ratio,
+                        seed=cfg.seed + epoch * 1000 + idx,
+                        target_node_types=cfg.target_node_types,
+                    )
+                    m_data = batch.masked_data.to(dev)
+                pred_dict, _ = model(m_data)
+                loss, mae, per_type = compute_masked_reconstruction_loss(pred_dict, batch, dev)
+                epoch_losses.append(loss)
+                epoch_maes.append(mae)
+                for k, v in per_type.items():
+                    type_accum.setdefault(k, []).append(v)
 
-        total_loss = torch.stack(epoch_losses).mean()
+            total_loss = torch.stack(epoch_losses).mean()
+            final_mae = float(np.mean(epoch_maes))
+            final_per_type = {k: float(np.mean(vals)) for k, vals in type_accum.items()}
+
         total_loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=2.0)
         optimizer.step()
 
         loss_val = float(total_loss.detach().cpu().item())
         loss_history.append(loss_val)
-        final_mae = float(np.mean(epoch_maes))
-        final_per_type = {k: float(np.mean(vals)) for k, vals in type_accum.items()}
 
     ckpt_path_str: str | None = None
     metrics_path_str: str | None = None

@@ -6,7 +6,7 @@ import json
 from typing import Any, Literal, Protocol
 import urllib.request
 
-ChangeDirection = Literal["increase", "decrease", "unchanged", "ambiguous"]
+ChangeDirection = Literal["increase", "decrease", "unchanged", "ambiguous", "missing_measurement"]
 EpistemicStatus = Literal["observed", "predicted", "candidate_prior"]
 UncertaintyLevel = Literal["low", "moderate", "high"]
 
@@ -76,7 +76,14 @@ class InterpretationProvider(Protocol):
         ...
 
 
-def _classify_direction(delta: float | None, eps: float = 1e-3) -> ChangeDirection:
+def _classify_direction(
+    delta: float | None,
+    *,
+    is_missing: bool = False,
+    eps: float = 1e-3,
+) -> ChangeDirection:
+    if is_missing:
+        return "missing_measurement"
     if delta is None:
         return "ambiguous"
     if delta > eps:
@@ -207,7 +214,8 @@ class OllamaGemmaProvider:
             "1. Every item in 'claims' MUST correspond to a non-missing evidence_item (is_missing == false) and "
             "MUST cite its exact 'evidence_id' inside 'evidence_refs'.\n"
             "2. Set 'change_direction' to 'increase' if delta > 0.001, 'decrease' if delta < -0.001, "
-            "'unchanged' if abs(delta) <= 0.001, or 'ambiguous' if delta is null.\n"
+            "'unchanged' if abs(delta) <= 0.001 or delta == 0.0, or 'ambiguous' if delta is null. "
+            "Under no circumstances label an exact zero or near-zero delta as 'ambiguous'.\n"
             "3. Preserve 'epistemic_status' EXACTLY from the evidence item's 'epistemic_category' "
             "('observed', 'predicted', or 'candidate_prior'). Never label a predicted or candidate_prior item as 'observed'.\n"
             "4. Set 'uncertainty_level' to 'low' ONLY for observed items with unique ambiguity_status; "
@@ -248,7 +256,7 @@ class OllamaGemmaProvider:
 
         def _parse_claim(c_dict: dict[str, Any], idx: int, default_supported: bool) -> ScientificClaim:
             cdir = str(c_dict.get("change_direction", "ambiguous"))
-            if cdir not in ("increase", "decrease", "unchanged", "ambiguous"):
+            if cdir not in ("increase", "decrease", "unchanged", "ambiguous", "missing_measurement"):
                 cdir = "ambiguous"
             estat = str(c_dict.get("epistemic_status", "candidate_prior"))
             if estat not in ("observed", "predicted", "candidate_prior"):
