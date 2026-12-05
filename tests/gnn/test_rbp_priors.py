@@ -181,6 +181,7 @@ def test_consolidation_preserves_missing_population_and_optional_apa_values():
     iso_idx = consolidated["utr_isoform"].node_ids.index("isoform:SAT1:exonic_proximal")
     assert consolidated["pas"].x[pas_idx, 2].item() == pytest.approx(0.7)
     assert consolidated["utr_isoform"].x[iso_idx, 2].item() == pytest.approx(0.7)
+    uses_isoform = ("population", "uses_isoform", "utr_isoform")
     fallback_df = pd.DataFrame([{
         "pas_id": "unmatched",
         "gene_symbol": "SAT1",
@@ -189,6 +190,14 @@ def test_consolidation_preserves_missing_population_and_optional_apa_values():
     }])
     consolidated = consolidate_prior_with_scpolaseq(prior, pas_quantification_by_population=fallback_df)
     assert consolidated["pas"].x[pas_idx, 2].item() == pytest.approx(0.6)
+
+    count_only = pd.DataFrame([{"pas_id": pas_id, "pas_umi": 8.0}])
+    consolidated = consolidate_prior_with_scpolaseq(prior, pas_quantification_by_population=count_only)
+    edge_idx = (
+        consolidated[uses_isoform].edge_index[1] == iso_idx
+    ).nonzero(as_tuple=True)[0].item()
+    assert consolidated[uses_isoform].edge_attr_missing_mask[edge_idx, 0].item()
+    assert not consolidated[uses_isoform].edge_attr_missing_mask[edge_idx, 1].item()
 
 
 def test_directional_benchmark_requires_a_trained_checkpoint():

@@ -180,6 +180,7 @@ def consolidate_prior_with_scpolaseq(
                 if prop is not None:
                     g["utr_isoform"].x[iso_idx, 2] = prop
                     g["utr_isoform"].x_missing_mask[iso_idx, 2] = False
+                if prop is not None or umi is not None:
                     _update_isoform_usage_edges(g, iso_idx, prop, umi)
 
     # Re-validate schema compliance
@@ -225,7 +226,7 @@ def _update_population_observation_edges(
 def _update_isoform_usage_edges(
     graph: HeteroData,
     isoform_index: int,
-    proportion: float,
+    proportion: float | None,
     umi: float | None,
 ) -> None:
     for edge_type in (
@@ -237,8 +238,9 @@ def _update_isoform_usage_edges(
         rows = (store.edge_index[endpoint] == isoform_index).nonzero(as_tuple=True)[0]
         if not rows.numel():
             continue
-        store.edge_attr[rows, 0] = proportion
-        store.edge_attr_missing_mask[rows, 0] = False
+        if proportion is not None:
+            store.edge_attr[rows, 0] = proportion
+            store.edge_attr_missing_mask[rows, 0] = False
         if umi is not None:
             store.edge_attr[rows, 1] = float(np.log1p(max(0.0, umi)))
             store.edge_attr_missing_mask[rows, 1] = False
