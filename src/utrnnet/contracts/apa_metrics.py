@@ -17,7 +17,7 @@ References:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 import numpy as np
 
 
@@ -26,6 +26,7 @@ MetricOrientation = Literal[
     "proximal_high_distal_low",    # 1 = 100% proximal (shorter), 0 = 100% distal (longer)
     "symmetric_bipolar",           # -1 = 100% proximal, +1 = 100% distal
     "dispersion_entropy",          # >= 0, measures usage diversity across sites
+    "probability_simplex",         # Vector p in Delta^{K-1}, p_i >= 0, sum p_i = 1
 ]
 
 MetricBasis = Literal[
@@ -33,6 +34,7 @@ MetricBasis = Literal[
     "genomic_distance",            # Physical nucleotide distance in a shared reference basis
     "single_site_fraction",        # Isolated usage fraction of a single PAS
     "information_theory",          # Shannon entropy in bits or normalized
+    "probability_simplex",         # Full K-site probability simplex
 ]
 
 
@@ -167,6 +169,60 @@ APA_METRIC_REGISTRY: dict[str, APAMetricDefinition] = {
         ),
         provenance="scPolASeq_downstream/src/scpolaseq_downstream/apa.py",
     ),
+    "ipa_fraction": APAMetricDefinition(
+        metric_name="ipa_fraction",
+        version="utrnnet_scapture_ipa_v0.2",
+        formula_latex=r"f_{\mathrm{IPA}} = \sum_{i \in \mathrm{intronic}} p_i",
+        orientation="proximal_high_distal_low",
+        basis="single_site_fraction",
+        range_min=0.0,
+        range_max=1.0,
+        strand_aware=True,
+        description=(
+            "Cumulative usage fraction of intronic polyadenylation (IPA) cleavage sites. "
+            "Values near 1 indicate predominant premature intronic truncation."
+        ),
+        contrast_interpretation=(
+            "Delta f_IPA = f_A - f_B. Positive Delta f_IPA indicates increased intronic polyadenylation in A."
+        ),
+        provenance="UTRNNet Issue #7 / SCAPTURE DeepPASS intronic_ipa",
+    ),
+    "extended3p_fraction": APAMetricDefinition(
+        metric_name="extended3p_fraction",
+        version="utrnnet_scapture_extended3p_v0.2",
+        formula_latex=r"f_{\mathrm{ext3p}} = \sum_{i \in \mathrm{3'Extended}} p_i",
+        orientation="distal_high_proximal_low",
+        basis="single_site_fraction",
+        range_min=0.0,
+        range_max=1.0,
+        strand_aware=True,
+        description=(
+            "Cumulative usage fraction of 3'-extended cleavage sites downstream of annotated 3'UTRs. "
+            "Values near 1 indicate predominant distal 3'UTR extension."
+        ),
+        contrast_interpretation=(
+            "Delta f_ext3p = f_A - f_B. Positive Delta f_ext3p indicates increased 3'-extended PAS usage in A."
+        ),
+        provenance="UTRNNet Issue #7 / SCAPTURE DeepPASS 3primeExtended",
+    ),
+    "pas_simplex_distribution": APAMetricDefinition(
+        metric_name="pas_simplex_distribution",
+        version="utrnnet_pas_simplex_v0.2",
+        formula_latex=r"\mathbf{p} = (p_1, \dots, p_K) \in \Delta^{K-1}, \; p_i \ge 0, \; \sum_{i=1}^K p_i = 1",
+        orientation="probability_simplex",
+        basis="probability_simplex",
+        range_min=0.0,
+        range_max=1.0,
+        strand_aware=True,
+        description=(
+            "Full K-site probability simplex distribution over strand-ordered PAS sites (proximal to distal). "
+            "All scalar APA metrics derive analytically from this simplex."
+        ),
+        contrast_interpretation=(
+            "Simplex shift Delta p = p_A - p_B or KL(p_A || p_B) / Wasserstein distance on ordered PAS."
+        ),
+        provenance="UTRNNet Issue #7 / v0.2 simplex-first APA representation",
+    ),
 }
 
 
@@ -299,7 +355,7 @@ def compute_fixed_basis_genomic_magnetization(
 
 def validate_apa_metric_semantics(
     metric_name: str,
-    value: float | None,
+    value: float | Sequence[float] | np.ndarray | None,
     *,
     expected_orientation: str | None = None,
     allow_unregistered: bool = False,
@@ -326,12 +382,108 @@ def validate_apa_metric_semantics(
         )
 
     if value is not None:
-        if not np.isfinite(value):
-            raise ValueError(f"Metric {metric_name!r} value is non-finite: {value}")
-        if value < (defn.range_min - 1e-4) or value > (defn.range_max + 1e-4):
-            raise ValueError(
-                f"Metric {metric_name!r} value {value} is out of expected theoretical bounds "
-                f"[{defn.range_min}, {defn.range_max}] for definition {defn.version!r}."
-            )
+        if defn.basis == "probability_simplex":
+            arr = np.asarray(value, dtype=float)
+            if arr.ndim != 1 or arr.size == 0:
+                raise ValueError(f"Simplex metric {metric_name!r} must be a non-empty 1D vector.")
+            if not np.all(np.isfinite(arr)):
+                raise ValueError(f"Simplex metric {metric_name!r} contains non-finite values.")
+            if np.any(arr < -1e-6) or np.any(arr > 1.0 + 1e-6):
+                raise ValueError(f"Simplex metric {metric_name!r} entries must lie in [0, 1].")
+            if abs(float(arr.sum()) - 1.0) > 1e-4:
+                raise ValueError(
+                    f"Simplex metric {metric_name!r} entries must sum to 1.0, got {float(arr.sum())}."
+                )
+        else:
+            scalar = float(value)  # type: ignore[arg-type]
+            if not np.isfinite(scalar):
+                raise ValueError(f"Metric {metric_name!r} value is non-finite: {value}")
+            if scalar < (defn.range_min - 1e-4) or scalar > (defn.range_max + 1e-4):
+                raise ValueError(
+                    f"Metric {metric_name!r} value {scalar} is out of expected theoretical bounds "
+                    f"[{defn.range_min}, {defn.range_max}] for definition {defn.version!r}."
+                )
 
     return True
+
+
+def derive_apa_metrics_from_simplex(
+    pas_proportions: Sequence[float] | np.ndarray,
+    *,
+    site_classes: Sequence[str] | None = None,
+    genomic_positions: Sequence[float] | None = None,
+    normalize: bool = True,
+) -> dict[str, Any]:
+    """Analytically derive all canonical scalar APA metrics from a strand-ordered PAS simplex.
+
+    Args:
+        pas_proportions: Non-negative usage weights ordered from proximal (index 0) to distal (index K-1).
+        site_classes: Optional per-site class labels (e.g., `'intronic_ipa'`, `'3primeExtended'`, `'exonic'`).
+        genomic_positions: Optional normalized genomic positions in `[0, 1]` (0=proximal, 1=distal).
+            If omitted, falls back to uniform rank positions `i / (K - 1)`.
+        normalize: If True, normalizes positive weights to sum to 1.0; if False, requires sum == 1.0.
+
+    Returns:
+        Dictionary with `pas_simplex_distribution`, `shortening_index`, `proximal_pas_fraction`,
+        `magnetization_rank`, `magnetization_genomic`, `apa_entropy`, `ipa_fraction`, and
+        `extended3p_fraction`.
+    """
+    p = np.asarray(pas_proportions, dtype=float)
+    if p.ndim != 1 or p.size == 0:
+        raise ValueError("pas_proportions must be a non-empty 1D array.")
+    if not np.all(np.isfinite(p)) or np.any(p < 0.0):
+        raise ValueError("pas_proportions must be finite and non-negative.")
+
+    total = float(p.sum())
+    if total <= 0.0:
+        raise ValueError("pas_proportions sum must be > 0.")
+    if normalize:
+        p = p / total
+    elif abs(total - 1.0) > 1e-4:
+        raise ValueError(f"pas_proportions must sum to 1.0 when normalize=False, got {total}.")
+
+    k = int(p.size)
+    if site_classes is not None and len(site_classes) != k:
+        raise ValueError(f"site_classes length ({len(site_classes)}) must match K ({k}).")
+    if genomic_positions is not None and len(genomic_positions) != k:
+        raise ValueError(f"genomic_positions length ({len(genomic_positions)}) must match K ({k}).")
+
+    if k == 1:
+        si = 0.0
+        m_rank = -1.0
+    else:
+        ranks = np.linspace(0.0, 1.0, k, dtype=float)
+        si = float(np.sum(p * ranks))
+        m_rank = float(2.0 * si - 1.0)
+
+    if genomic_positions is not None:
+        x_gen = np.asarray(genomic_positions, dtype=float)
+        if np.any(x_gen < -1e-6) or np.any(x_gen > 1.0 + 1e-6):
+            raise ValueError("genomic_positions must lie in [0, 1].")
+        m_gen = float(np.sum(p * (2.0 * x_gen - 1.0)))
+    else:
+        m_gen = m_rank
+
+    pos_mask = p > 0.0
+    entropy = float(-np.sum(p[pos_mask] * np.log2(p[pos_mask]))) if np.any(pos_mask) else 0.0
+
+    ipa_frac = 0.0
+    ext3p_frac = 0.0
+    if site_classes is not None:
+        for idx, cls_label in enumerate(site_classes):
+            low = str(cls_label).strip().lower()
+            if "intron" in low or "ipa" in low:
+                ipa_frac += float(p[idx])
+            elif "extend" in low or "ext3p" in low or "3prime" in low:
+                ext3p_frac += float(p[idx])
+
+    return {
+        "pas_simplex_distribution": [float(x) for x in p.tolist()],
+        "shortening_index": float(np.clip(si, 0.0, 1.0)),
+        "proximal_pas_fraction": float(np.clip(p[0], 0.0, 1.0)),
+        "magnetization_rank": float(np.clip(m_rank, -1.0, 1.0)),
+        "magnetization_genomic": float(np.clip(m_gen, -1.0, 1.0)),
+        "apa_entropy": max(0.0, entropy),
+        "ipa_fraction": float(np.clip(ipa_frac, 0.0, 1.0)),
+        "extended3p_fraction": float(np.clip(ext3p_frac, 0.0, 1.0)),
+    }

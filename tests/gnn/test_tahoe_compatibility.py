@@ -123,3 +123,36 @@ def test_run_domain_compatibility_benchmark_with_local_fixtures(tmp_path, includ
     assert res["synthetic_calibration_only"] is True
     assert "not Tahoe-100M" in res["reference_profile_source"]
     assert (tmp_path / "test_out" / "domain_compatibility_benchmark_results.json").exists()
+
+
+def test_mammary_epithelial_programs_with_mouse_ortholog_bridge():
+    from utrnnet.priors.orthologs import to_mouse_symbol
+    from utrnnet.tahoe import MAMMARY_EPITHELIAL_PROGRAMS
+
+    assert len(MAMMARY_EPITHELIAL_PROGRAMS) == 5
+    human_genes = [g for prog in MAMMARY_EPITHELIAL_PROGRAMS.values() for g in prog["genes"]]
+    ref_human = {g: float(i + 1) for i, g in enumerate(human_genes)}
+    tgt_mouse = {to_mouse_symbol(g): float(i + 1) for i, g in enumerate(human_genes)}
+
+    bridged = evaluate_domain_compatibility(
+        ref_human,
+        tgt_mouse,
+        reference_species="human",
+        target_species="mouse",
+        use_ortholog_bridge=True,
+        programs=MAMMARY_EPITHELIAL_PROGRAMS,
+    )
+    assert bridged.is_out_of_domain is False
+    assert bridged.shared_gene_jaccard == 1.0
+    assert bridged.functional_compatibility_score >= 0.9
+
+    unbridged = evaluate_domain_compatibility(
+        ref_human,
+        tgt_mouse,
+        reference_species="human",
+        target_species="mouse",
+        use_ortholog_bridge=False,
+        programs=MAMMARY_EPITHELIAL_PROGRAMS,
+    )
+    assert unbridged.is_out_of_domain is True
+    assert unbridged.n_shared_genes == 0

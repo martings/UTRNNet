@@ -103,18 +103,52 @@ def test_target_masking_and_strict_leakage_protection(tmp_path: Path):
     assert torch.all(cand_bind.edge_attr[:, 3] == 0.0)
     assert torch.all(cand_bind.edge_attr_missing_mask[:, 3])
 
-    # 5. Verify indirect PAS-usage leakage path is guarded (survival_probability, cis-dosage, gene/pop APA summaries)
+    # 5. Verify indirect PAS-usage leakage path is guarded per affected gene
+    #    (survival_probability, cis-dosage, gene APA summaries, candidate_regulation cis_prior)
     explicit_mask = {nt: torch.zeros_like(data[nt].x_missing_mask) for nt in data.node_types}
     explicit_mask["pas"][0, 2] = True
     pas_batch = apply_feature_mask_with_leakage_guard(data, mask_ratio=0.0, explicit_node_mask=explicit_mask)
-    assert torch.all(pas_batch.masked_data["regulatory_region"].x[:, 3] == 0.0)
-    assert torch.all(pas_batch.masked_data["regulatory_region"].x_missing_mask[:, 3])
+    assert torch.all(pas_batch.masked_data["regulatory_region"].x[:2, 3] == 0.0)
+    assert torch.all(pas_batch.masked_data["regulatory_region"].x_missing_mask[:2, 3])
     assert torch.all(pas_batch.masked_data["regulator"].x[:, 5:7] == 0.0)
     assert torch.all(pas_batch.masked_data["regulator"].x_missing_mask[:, 5:7])
-    assert torch.all(pas_batch.masked_data["gene"].x[:, 3:6] == 0.0)
-    assert torch.all(pas_batch.masked_data["gene"].x_missing_mask[:, 3:6])
-    assert torch.all(pas_batch.masked_data[("regulator", "candidate_regulation", "gene")].edge_attr[:, 0] == 0.0)
-    assert torch.all(pas_batch.masked_data[("regulator", "candidate_regulation", "gene")].edge_attr_missing_mask[:, 0])
+    assert torch.all(pas_batch.masked_data["gene"].x[0, 3:6] == 0.0)
+    assert torch.all(pas_batch.masked_data["gene"].x_missing_mask[0, 3:6])
+    cr_ei = pas_batch.masked_data[("regulator", "candidate_regulation", "gene")].edge_index
+    cr_ea = pas_batch.masked_data[("regulator", "candidate_regulation", "gene")].edge_attr
+    cr_miss = pas_batch.masked_data[("regulator", "candidate_regulation", "gene")].edge_attr_missing_mask
+    gene0_edges = cr_ei[1] == 0
+    assert bool(gene0_edges.any())
+    assert torch.all(cr_ea[gene0_edges, 0] == 0.0)
+    assert torch.all(cr_miss[gene0_edges, 0])
+
+
+def test_multi_gene_leakage_isolation(tmp_path: Path):
+    """Masking PAS usage on gene 0 must sanitize gene 0's subgraph without wiping unrelated gene 1."""
+    data = _build_synthetic_two_gene_graph(tmp_path)
+    assert data["gene"].x.shape[0] == 2
+
+    explicit_mask = {nt: torch.zeros_like(data[nt].x_missing_mask) for nt in data.node_types}
+    explicit_mask["pas"][0, 2] = True
+    pas_batch = apply_feature_mask_with_leakage_guard(data, mask_ratio=0.0, explicit_node_mask=explicit_mask)
+    masked = pas_batch.masked_data
+
+    # Gene 0's APA summary is sanitized
+    assert torch.all(masked["gene"].x[0, 3:6] == 0.0)
+    assert torch.all(masked["gene"].x_missing_mask[0, 3:6])
+
+    # Gene 1's APA summary and non-shared regulatory_region remain intact
+    assert torch.allclose(masked["gene"].x[1, 3:6], data["gene"].x[1, 3:6])
+    assert torch.equal(masked["gene"].x_missing_mask[1, 3:6], data["gene"].x_missing_mask[1, 3:6])
+    assert torch.allclose(masked["regulatory_region"].x[2, 3], data["regulatory_region"].x[2, 3])
+    assert bool(masked["regulatory_region"].x_missing_mask[2, 3]) == bool(data["regulatory_region"].x_missing_mask[2, 3])
+
+    # Gene 1's PAS nodes are preserved
+    gene1_pas = masked[("gene", "has_pas", "pas")].edge_index[1][
+        masked[("gene", "has_pas", "pas")].edge_index[0] == 1
+    ]
+    assert gene1_pas.numel() > 0
+    assert torch.allclose(masked["pas"].x[gene1_pas, 2:5], data["pas"].x[gene1_pas, 2:5])
 
 
 def test_negative_control_edge_randomization(tmp_path: Path):

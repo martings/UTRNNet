@@ -293,3 +293,76 @@ def test_preassembled_prior_graph_lossless_serialization_roundtrip(tmp_path: Pat
     assert reloaded["regulator"].functional_classes == g["regulator"].functional_classes
     assert reloaded["cpa_factor"].cpa_symbols == g["cpa_factor"].cpa_symbols
     assert reloaded["pas"].region_types == g["pas"].region_types
+
+
+def test_graph_builder_connects_cnot4_srsf1_srsf2_and_generic_candidate_regulation():
+    """CNOT4, SRSF1, SRSF2 must be bound and candidate_regulation must reflect all bound RBPs."""
+    g = build_preassembled_regulatory_prior_graph(seed=7)
+    reg_syms = g["regulator"].regulator_symbols
+    cb_ei = g[("regulatory_region", "candidate_binding", "regulator")].edge_index
+    bound_reg_syms = {reg_syms[int(idx)] for idx in cb_ei[1].tolist()}
+
+    for required_rbp in ("CNOT4", "SRSF1", "SRSF2"):
+        assert required_rbp in bound_reg_syms, f"{required_rbp} missing from candidate_binding edges"
+
+    cr_ei = g[("regulator", "candidate_regulation", "gene")].edge_index
+    cr_reg_syms = {reg_syms[int(idx)] for idx in cr_ei[0].tolist()}
+    assert cr_reg_syms == bound_reg_syms
+    assert len(cr_reg_syms) > 4
+
+
+def test_consolidator_cpa_ortholog_add_missing_and_multi_population():
+    """Verify CPA updates, ortholog matching, add_missing_genes, and multi-population consolidation."""
+    from utrnnet.priors import consolidate_prior_multi_population, consolidate_prior_with_scpolaseq
+
+    g_prior = build_preassembled_regulatory_prior_graph(seed=11)
+
+    gene_df = pd.DataFrame(
+        [
+            {"population": "PopA", "gene_symbol": "Itgb1", "mean_umi": 12.0, "shortening_index": 0.72},
+            {"population": "PopA", "gene_symbol": "Runx1", "mean_umi": 8.5, "shortening_index": 0.40},
+            {"population": "PopB", "gene_symbol": "Itgb1", "mean_umi": 5.0, "shortening_index": 0.30},
+            {"population": "PopB", "gene_symbol": "Runx1", "mean_umi": 14.0, "shortening_index": 0.85},
+        ]
+    )
+    reg_df = pd.DataFrame(
+        [
+            {"population": "PopA", "regulator": "Elavl1", "mean_umi_per_cell": 4.0, "abundance_factor": 1.1},
+            {"population": "PopB", "regulator": "Elavl1", "mean_umi_per_cell": 1.5, "abundance_factor": 0.6},
+        ]
+    )
+    cpa_df = pd.DataFrame(
+        [
+            {"population": "PopA", "cpa_factor": "Cpsf6", "mean_expr": 3.2, "pct_expressing": 0.75},
+            {"population": "PopB", "cpa_factor": "Cpsf6", "mean_expr": 1.1, "pct_expressing": 0.40},
+        ]
+    )
+
+    single = consolidate_prior_with_scpolaseq(
+        g_prior,
+        gene_expression_by_population=gene_df[gene_df["population"] == "PopA"],
+        regulator_abundance_by_population=reg_df[reg_df["population"] == "PopA"],
+        cpa_expression_by_population=cpa_df[cpa_df["population"] == "PopA"],
+        population_name="PopA",
+        add_missing_genes=True,
+    )
+    assert "Runx1" in single["gene"].gene_symbols
+    cpsf6_idx = single["cpa_factor"].cpa_symbols.index("CPSF6")
+    assert not bool(single["cpa_factor"].x_missing_mask[cpsf6_idx, 0])
+    assert abs(float(single["cpa_factor"].x[cpsf6_idx, 1]) - 0.75) < 1e-5
+
+    elavl1_idx = single["regulator"].regulator_symbols.index("ELAVL1")
+    assert not bool(single["regulator"].x_missing_mask[elavl1_idx, 0])
+
+    multi = consolidate_prior_multi_population(
+        g_prior,
+        gene_expression_by_population=gene_df,
+        regulator_abundance_by_population=reg_df,
+        cpa_expression_by_population=cpa_df,
+        add_missing_genes=True,
+    )
+    assert len(multi) == 2
+    assert multi[0].consolidated_population == "PopA"
+    assert multi[1].consolidated_population == "PopB"
+    assert "Runx1" in multi[0]["gene"].gene_symbols
+    assert "Runx1" in multi[1]["gene"].gene_symbols
