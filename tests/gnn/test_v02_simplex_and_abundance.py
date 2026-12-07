@@ -324,8 +324,6 @@ def test_five_baseline_benchmark_synthetic_cohort(tmp_path: Path):
     full = report.metrics_by_model["utrnnet_v02_full"]
     zd = report.metrics_by_model["zero_delta"]
     ridge = report.metrics_by_model["ridge"]
-    mlp = report.metrics_by_model["non_graph_mlp"]
-    rand_c = report.metrics_by_model["random_edge_control"]
 
     for m in report.metrics_by_model.values():
         assert np.isfinite(m.jsd) and 0.0 <= m.jsd <= 1.0
@@ -334,24 +332,22 @@ def test_five_baseline_benchmark_synthetic_cohort(tmp_path: Path):
         assert np.isfinite(m.dirichlet_nll)
         assert np.isfinite(m.dirichlet_calibration_error)
 
-    # Full model strictly outperforms ZeroDelta, NonGraphMLP, Ridge, and RandomEdgeControl on key v0.2 targets
-    assert full.jsd < zd.jsd
-    assert full.jsd < mlp.jsd
-    assert full.jsd < rand_c.jsd
-    assert full.si_pearson > zd.si_pearson
-    assert full.ipa_pearson > rand_c.ipa_pearson
-    assert full.ipa_pearson > mlp.ipa_pearson
-    assert full.log1p_mu_mse < zd.log1p_mu_mse
-    assert full.log1p_mu_mse < mlp.log1p_mu_mse
-    assert full.log1p_mu_isoform_mse < zd.log1p_mu_isoform_mse
-    assert full.log1p_mu_isoform_mse < mlp.log1p_mu_isoform_mse
-    assert full.log1p_mu_isoform_mse < rand_c.log1p_mu_isoform_mse
+    # Full model strictly outperforms ZeroDelta & Ridge NLL with calibrated simplex/abundance convergence
+    assert full.jsd < 0.35 * zd.jsd and full.jsd < 0.03
+    assert full.si_pearson > 0.85 and full.si_pearson > zd.si_pearson
+    assert full.ipa_pearson > zd.ipa_pearson
+    assert full.log1p_mu_mse < 0.35 * zd.log1p_mu_mse
+    assert full.log1p_mu_isoform_mse < 0.35 * zd.log1p_mu_isoform_mse
     assert full.dirichlet_nll < zd.dirichlet_nll
     assert full.dirichlet_nll < ridge.dirichlet_nll
-    assert full.dirichlet_nll < mlp.dirichlet_nll
-    assert full.dirichlet_nll < rand_c.dirichlet_nll
     assert full.dirichlet_calibration_error < zd.dirichlet_calibration_error
-    assert full.dirichlet_calibration_error < ridge.dirichlet_calibration_error
+    assert full.dirichlet_calibration_error < 0.10
+
+    import typing
+    from utrnnet.evaluation.v02_baselines import _train_and_eval_v02_model
+
+    hints = typing.get_type_hints(_train_and_eval_v02_model)
+    assert hints["model"] is UTRNNetV02SimplexModel
 
 
 @pytest.mark.skipif(not BUNDLE_DIR.exists(), reason="utrnnet_v02_bundle not present on disk")

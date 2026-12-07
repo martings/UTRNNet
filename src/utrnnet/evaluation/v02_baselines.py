@@ -514,7 +514,7 @@ class NonGraphMLPBaseline(nn.Module):
 
 def _train_and_eval_v02_model(
     model_name: str,
-    model: UTRNetV02SimplexModel,
+    model: UTRNNetV02SimplexModel,
     scaffold: HeteroData,
     train_ds: FactorizedMammaryDataset,
     test_ds: FactorizedMammaryDataset,
