@@ -320,3 +320,41 @@ def test_cis_reg_seed_mask_not_mutated_across_shared_gene(tmp_path: Path):
     # Gene 1 (only targeted by regulator 1, NOT seeded in explicit_mask) must remain intact
     assert torch.allclose(masked["gene"].x[1, 3:6], g["gene"].x[1, 3:6])
     assert torch.equal(masked["gene"].x_missing_mask[1, 3:6], g["gene"].x_missing_mask[1, 3:6])
+
+
+def test_explicit_population_apa_mask_sanitizes_incident_genes_and_pas():
+    """Masking observed population APA summary (cols 2:5) via explicit_node_mask must sanitize incident genes/PAS/isoforms."""
+    import pandas as pd
+    from utrnnet.priors import consolidate_prior_with_scpolaseq
+
+    prior = build_preassembled_regulatory_prior_graph(seed=5)
+    pop_df = pd.DataFrame([{"population": "PopObs", "n_cells": 50, "mean_shortening_index": 0.55}])
+    gene_df = pd.DataFrame([{"gene_symbol": "SAT1", "mean_umi": 3.0, "shortening_index": 0.55}])
+    pas_df = pd.DataFrame([{"gene_symbol": "SAT1", "site_type": "exonic_proximal", "pas_proportion": 0.6, "pas_umi": 20.0}])
+    data = consolidate_prior_with_scpolaseq(
+        prior,
+        population_metadata=pop_df,
+        gene_expression_by_population=gene_df,
+        pas_quantification_by_population=pas_df,
+        population_name="PopObs",
+    )
+    assert not bool(data["population"].x_missing_mask[0, 2])
+    sat1_idx = data["gene"].gene_symbols.index("SAT1")
+    assert not bool(data["gene"].x_missing_mask[sat1_idx, 3])
+    sat1_pas_idx = data["pas"].node_ids.index("pas:SAT1:exonic_proximal")
+    assert not bool(data["pas"].x_missing_mask[sat1_pas_idx, 2])
+
+    explicit_mask = {nt: torch.zeros_like(data[nt].x_missing_mask) for nt in data.node_types}
+    explicit_mask["population"][0, 2] = True
+    batch = apply_feature_mask_with_leakage_guard(data, mask_ratio=0.0, explicit_node_mask=explicit_mask)
+    masked = batch.masked_data
+
+    assert torch.all(masked["population"].x[0, 2:5] == 0.0)
+    assert torch.all(masked["population"].x_missing_mask[0, 2:5])
+    assert torch.all(masked["gene"].x[sat1_idx, 3:6] == 0.0)
+    assert torch.all(masked["gene"].x_missing_mask[sat1_idx, 3:6])
+    assert torch.all(masked["pas"].x[sat1_pas_idx, 2:5] == 0.0)
+    assert torch.all(masked["pas"].x_missing_mask[sat1_pas_idx, 2:5])
+    sat1_iso_idx = data["utr_isoform"].node_ids.index("isoform:SAT1:exonic_proximal")
+    assert masked["utr_isoform"].x[sat1_iso_idx, 2].item() == 0.0
+    assert bool(masked["utr_isoform"].x_missing_mask[sat1_iso_idx, 2])

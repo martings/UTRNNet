@@ -323,6 +323,15 @@ def apply_feature_mask_with_leakage_guard(
         if ("gene" in reconstruction_mask and reconstruction_mask["gene"].numel() > 0)
         else torch.zeros((0,), dtype=torch.bool)
     )
+    pop_apa_masked = (
+        (
+            reconstruction_mask["population"][:, 2]
+            | reconstruction_mask["population"][:, 3]
+            | reconstruction_mask["population"][:, 4]
+        )
+        if ("population" in reconstruction_mask and reconstruction_mask["population"].numel() > 0)
+        else torch.zeros((0,), dtype=torch.bool)
+    )
 
     any_apa_or_usage_masked = (
         bool(pas_masked.any())
@@ -330,6 +339,7 @@ def apply_feature_mask_with_leakage_guard(
         or bool(surv_masked.any())
         or bool(cis_reg_masked.any())
         or bool(gene_apa_masked.any())
+        or bool(pop_apa_masked.any())
     )
     if any_apa_or_usage_masked:
         affected_genes = gene_apa_masked.clone()
@@ -342,7 +352,32 @@ def apply_feature_mask_with_leakage_guard(
             if ("population" in masked_data.node_types and masked_data["population"].x.numel() > 0)
             else 0
         )
-        affected_pops = torch.zeros((n_pop,), dtype=torch.bool)
+        affected_pops = (
+            pop_apa_masked.clone()
+            if (n_pop > 0 and pop_apa_masked.numel() == n_pop)
+            else torch.zeros((n_pop,), dtype=torch.bool)
+        )
+
+        # If population APA summaries (cols 2:5) are explicitly masked, seed incident genes and isoforms
+        if n_pop > 0 and pop_apa_masked.numel() > 0 and bool(pop_apa_masked.any()):
+            _propagate_edge_mask(
+                masked_data, ("population", "expresses_gene", "gene"), pop_apa_masked, affected_genes, bidirectional=False
+            )
+            rev_eg = ("gene", "rev_expresses_gene", "population")
+            if rev_eg in masked_data.edge_types and masked_data[rev_eg].edge_index.numel() > 0 and affected_genes.numel() > 0:
+                ei = masked_data[rev_eg].edge_index.detach().cpu()
+                hit = pop_apa_masked[ei[1]]
+                if bool(hit.any()):
+                    affected_genes[ei[0, hit]] = True
+            _propagate_edge_mask(
+                masked_data, ("population", "uses_isoform", "utr_isoform"), pop_apa_masked, affected_isos, bidirectional=False
+            )
+            rev_ui = ("utr_isoform", "rev_uses_isoform", "population")
+            if rev_ui in masked_data.edge_types and masked_data[rev_ui].edge_index.numel() > 0 and affected_isos.numel() > 0:
+                ei = masked_data[rev_ui].edge_index.detach().cpu()
+                hit = pop_apa_masked[ei[1]]
+                if bool(hit.any()):
+                    affected_isos[ei[0, hit]] = True
 
         # If a regulator's cis-dosage (cols 5:7) is explicitly masked, seed only its incident
         # regulatory regions and target genes (never unrelated genes, and keep `cis_reg_masked` immutable).

@@ -434,3 +434,16 @@ def test_consolidator_cpa_ortholog_add_missing_and_multi_population(tmp_path: Pa
         for symbol in cons_dup["gene"].gene_symbols
     ) == 1
     assert validate_cell_regulatory_state(cons_dup).valid is True
+
+    # Newly appended gene CPA edges must mark uncomputed interaction_score missing and is_complete_prediction=0.0
+    runx1_idx = single["gene"].gene_symbols.index("Runx1")
+    for etype, gene_end in (
+        (("cpa_factor", "modulates_apa", "gene"), 1),
+        (("gene", "rev_modulates_apa", "cpa_factor"), 0),
+    ):
+        store = single[etype]
+        rows = (store.edge_index[gene_end] == runx1_idx).nonzero(as_tuple=True)[0]
+        assert rows.numel() > 0
+        assert torch.all(store.edge_attr[rows, 3] == 0.0)
+        assert torch.all(store.edge_attr_missing_mask[rows, 3])
+        assert torch.all(store.edge_attr[rows, 4] == 0.0)

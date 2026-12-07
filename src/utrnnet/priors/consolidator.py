@@ -420,8 +420,8 @@ def _append_gene_node(graph: HeteroData, gene_symbol: str) -> int:
                     graph[("cpa_factor", "modulates_apa", "gene")],
                     c_idx,
                     new_idx,
-                    [1.0, 1.0, 0.85, 0.5, 1.0],
-                    [False, False, False, False, False],
+                    [1.0, 1.0, 0.85, 0.0, 0.0],
+                    [False, False, False, True, False],
                     "curated_literature_and_correlation",
                 )
             if ("gene", "rev_modulates_apa", "cpa_factor") in graph.edge_types:
@@ -429,8 +429,8 @@ def _append_gene_node(graph: HeteroData, gene_symbol: str) -> int:
                     graph[("gene", "rev_modulates_apa", "cpa_factor")],
                     new_idx,
                     c_idx,
-                    [1.0, 1.0, 0.85, 0.5, 1.0],
-                    [False, False, False, False, False],
+                    [1.0, 1.0, 0.85, 0.0, 0.0],
+                    [False, False, False, True, False],
                     "curated_literature_and_correlation",
                 )
     return new_idx
