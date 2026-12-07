@@ -188,28 +188,18 @@ def apply_feature_mask_with_leakage_guard(
         mask_isoform_usage_in_scores=True,
     )
 
-    # 1. Gene expression leakage guard (gene col 0 <-> expresses_gene edges)
-    if "gene" in reconstruction_mask and reconstruction_mask["gene"].numel() > 0:
-        masked_genes = reconstruction_mask["gene"][:, 0]
-        if bool(masked_genes.any()):
-            for etype, gene_end in [
-                (("population", "expresses_gene", "gene"), 1),
-                (("gene", "rev_expresses_gene", "population"), 0),
-            ]:
-                if etype in masked_data.edge_types and masked_data[etype].edge_index.numel() > 0:
-                    ei = masked_data[etype].edge_index
-                    hit = masked_genes.to(ei.device)[ei[gene_end]]
-                    if bool(hit.any()):
-                        masked_data[etype].edge_attr = masked_data[etype].edge_attr.clone()
-                        masked_data[etype].edge_attr_missing_mask = masked_data[etype].edge_attr_missing_mask.clone()
-                        masked_data[etype].edge_attr[hit, :2] = 0.0
-                        masked_data[etype].edge_attr_missing_mask[hit, :2] = True
-                        sanitized_edges.append(etype)
-
-    # 2. Regulator <-> CPA factor abundance leakage guard
-    #    Synchronizes `regulator` cols 0:2 (and expresses_regulator edges) with `cpa_factor` cols 0:2.
+    # 1 & 2. Synchronized Gene <-> Regulator <-> CPA factor expression/abundance leakage guard
+    #        Prevents leaked UMI / abundance observations when the same biological factor
+    #        appears concurrently as `gene`, `regulator`, and/or `cpa_factor`.
+    has_gene = "gene" in masked_data.node_types and masked_data["gene"].x.numel() > 0
     has_reg = "regulator" in masked_data.node_types and masked_data["regulator"].x.numel() > 0
     has_cpa = "cpa_factor" in masked_data.node_types and masked_data["cpa_factor"].x.numel() > 0
+
+    masked_genes = (
+        reconstruction_mask["gene"][:, 0].clone()
+        if (has_gene and "gene" in reconstruction_mask and reconstruction_mask["gene"].numel() > 0)
+        else torch.zeros((int(masked_data["gene"].x.shape[0]) if has_gene else 0,), dtype=torch.bool)
+    )
     masked_regs = (
         (reconstruction_mask["regulator"][:, 0] | reconstruction_mask["regulator"][:, 1]).clone()
         if (has_reg and "regulator" in reconstruction_mask and reconstruction_mask["regulator"].numel() > 0)
@@ -221,23 +211,57 @@ def apply_feature_mask_with_leakage_guard(
         else torch.zeros((int(masked_data["cpa_factor"].x.shape[0]) if has_cpa else 0,), dtype=torch.bool)
     )
 
-    if has_reg and has_cpa and (bool(masked_regs.any()) or bool(masked_cpas.any())):
-        reg_keys = _extract_symbol_keys(masked_data["regulator"], "regulator_symbols")
-        cpa_keys = _extract_symbol_keys(masked_data["cpa_factor"], "cpa_symbols")
-        masked_reg_sym_set = {
-            reg_keys[i] for i in torch.nonzero(masked_regs, as_tuple=False).flatten().tolist() if reg_keys[i]
-        }
-        masked_cpa_sym_set = {
-            cpa_keys[i] for i in torch.nonzero(masked_cpas, as_tuple=False).flatten().tolist() if cpa_keys[i]
-        }
-        shared_masked_syms = masked_reg_sym_set | masked_cpa_sym_set
+    if bool(masked_genes.any()) or bool(masked_regs.any()) or bool(masked_cpas.any()):
+        gene_keys = _extract_symbol_keys(masked_data["gene"], "gene_symbols") if has_gene else []
+        reg_keys = _extract_symbol_keys(masked_data["regulator"], "regulator_symbols") if has_reg else []
+        cpa_keys = _extract_symbol_keys(masked_data["cpa_factor"], "cpa_symbols") if has_cpa else []
+
+        shared_masked_syms: set[str] = set()
+        if has_gene and bool(masked_genes.any()):
+            shared_masked_syms.update(
+                gene_keys[i] for i in torch.nonzero(masked_genes, as_tuple=False).flatten().tolist() if gene_keys[i]
+            )
+        if has_reg and bool(masked_regs.any()):
+            shared_masked_syms.update(
+                reg_keys[i] for i in torch.nonzero(masked_regs, as_tuple=False).flatten().tolist() if reg_keys[i]
+            )
+        if has_cpa and bool(masked_cpas.any()):
+            shared_masked_syms.update(
+                cpa_keys[i] for i in torch.nonzero(masked_cpas, as_tuple=False).flatten().tolist() if cpa_keys[i]
+            )
+
         if shared_masked_syms:
-            for c_idx, c_key in enumerate(cpa_keys):
-                if c_key in shared_masked_syms:
-                    masked_cpas[c_idx] = True
+            for g_idx, g_key in enumerate(gene_keys):
+                if g_key in shared_masked_syms:
+                    masked_genes[g_idx] = True
             for r_idx, r_key in enumerate(reg_keys):
                 if r_key in shared_masked_syms:
                     masked_regs[r_idx] = True
+            for c_idx, c_key in enumerate(cpa_keys):
+                if c_key in shared_masked_syms:
+                    masked_cpas[c_idx] = True
+
+    if has_gene and bool(masked_genes.any()):
+        dev = masked_data["gene"].x.device
+        g_dev = masked_genes.to(dev)
+        masked_data["gene"].x = masked_data["gene"].x.clone()
+        masked_data["gene"].x_missing_mask = masked_data["gene"].x_missing_mask.clone()
+        masked_data["gene"].x[g_dev, 0] = 0.0
+        masked_data["gene"].x_missing_mask[g_dev, 0] = True
+        for etype, gene_end in [
+            (("population", "expresses_gene", "gene"), 1),
+            (("gene", "rev_expresses_gene", "population"), 0),
+        ]:
+            if etype in masked_data.edge_types and masked_data[etype].edge_index.numel() > 0:
+                ei = masked_data[etype].edge_index
+                hit = masked_genes.to(ei.device)[ei[gene_end]]
+                if bool(hit.any()):
+                    masked_data[etype].edge_attr = masked_data[etype].edge_attr.clone()
+                    masked_data[etype].edge_attr_missing_mask = masked_data[etype].edge_attr_missing_mask.clone()
+                    masked_data[etype].edge_attr[hit, :2] = 0.0
+                    masked_data[etype].edge_attr_missing_mask[hit, :2] = True
+                    if etype not in sanitized_edges:
+                        sanitized_edges.append(etype)
 
     if has_reg and bool(masked_regs.any()):
         dev = masked_data["regulator"].x.device

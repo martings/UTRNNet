@@ -409,8 +409,8 @@ def build_preassembled_regulatory_prior_graph(
                 reg_idx = rbp_list.index(reg_sym)
                 gene_bound_reg_indices.add(reg_idx)
                 # inferred_candidate edge schema: (sequence_or_cis_prior, accessibility, evidence_factor, interaction_score, is_complete_prediction)
-                # Binding evidence and intrinsic mechanism are represented separately.
-                cand_attr = [1.0, 0.85, EVIDENCE_TIER_FACTORS["motif_heuristic"], 0.0, 1.0]
+                # Binding evidence and intrinsic mechanism are represented separately; interaction_score is missing -> is_complete_prediction=0.0.
+                cand_attr = [1.0, 0.85, EVIDENCE_TIER_FACTORS["motif_heuristic"], 0.0, 0.0]
 
                 edge_dict[("regulatory_region", "candidate_binding", "regulator")].append((curr_reg_region_idx, reg_idx))
                 edge_attr_dict[("regulatory_region", "candidate_binding", "regulator")].append(cand_attr)
@@ -447,7 +447,7 @@ def build_preassembled_regulatory_prior_graph(
             edge_tier_dict[("gene", "rev_modulates_apa", "cpa_factor")].append(EVIDENCE_TIER_TO_ID["curated_literature_and_correlation"])
 
         # Regulator candidate regulation of gene (preserves motif_heuristic provenance from candidate_binding)
-        cand_reg_attr = [1.0, 0.85, EVIDENCE_TIER_FACTORS["motif_heuristic"], 0.0, 1.0]
+        cand_reg_attr = [1.0, 0.85, EVIDENCE_TIER_FACTORS["motif_heuristic"], 0.0, 0.0]
         cand_reg_missing = [False, False, False, True, False]
         cand_reg_tier = EVIDENCE_TIER_TO_ID["motif_heuristic"]
         for r_idx in sorted(gene_bound_reg_indices):

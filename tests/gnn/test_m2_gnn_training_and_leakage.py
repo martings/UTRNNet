@@ -231,35 +231,54 @@ def test_regulator_and_cpa_factor_abundance_masking_synchronized():
     import pandas as pd
 
     prior = build_preassembled_regulatory_prior_graph(seed=5)
+    gene_df = pd.DataFrame([{"gene_symbol": "Nudt21", "mean_umi": 2.4}])
     reg_df = pd.DataFrame([{"regulator": "NUDT21", "mean_umi_per_cell": 2.4, "abundance_factor": 1.15}])
     cpa_df = pd.DataFrame([{"factor": "NUDT21", "mean_expr": 2.4, "pct_expressing": 0.9}])
     cons = consolidate_prior_with_scpolaseq(
         prior,
+        gene_expression_by_population=gene_df,
         regulator_abundance_by_population=reg_df,
         cpa_expression_by_population=cpa_df,
         population_name="SyncPop",
+        add_missing_genes=True,
     )
+    gene_idx = cons["gene"].gene_symbols.index("Nudt21")
     reg_idx = cons["regulator"].regulator_symbols.index("NUDT21")
     cpa_idx = cons["cpa_factor"].cpa_symbols.index("NUDT21")
 
-    # 1. Masking regulator NUDT21 col 0 must zero and mask cpa_factor NUDT21 cols :2
+    def _assert_all_three_sanitized(batch):
+        md = batch.masked_data
+        assert md["gene"].x[gene_idx, 0].item() == 0.0
+        assert bool(md["gene"].x_missing_mask[gene_idx, 0])
+        assert torch.all(md["regulator"].x[reg_idx, :2] == 0.0)
+        assert torch.all(md["regulator"].x_missing_mask[reg_idx, :2])
+        assert torch.all(md["cpa_factor"].x[cpa_idx, :2] == 0.0)
+        assert torch.all(md["cpa_factor"].x_missing_mask[cpa_idx, :2])
+        eg_ei = md[("population", "expresses_gene", "gene")].edge_index
+        eg_hit = eg_ei[1] == gene_idx
+        assert bool(eg_hit.any())
+        assert torch.all(md[("population", "expresses_gene", "gene")].edge_attr[eg_hit, :2] == 0.0)
+        assert torch.all(md[("population", "expresses_gene", "gene")].edge_attr_missing_mask[eg_hit, :2])
+        er_ei = md[("population", "expresses_regulator", "regulator")].edge_index
+        er_hit = er_ei[1] == reg_idx
+        assert bool(er_hit.any())
+        assert torch.all(md[("population", "expresses_regulator", "regulator")].edge_attr[er_hit, :2] == 0.0)
+        assert torch.all(md[("population", "expresses_regulator", "regulator")].edge_attr_missing_mask[er_hit, :2])
+
+    # 1. Masking regulator NUDT21 col 0 sanitizes gene + regulator + cpa_factor + observation edges
     mask_reg = {nt: torch.zeros_like(cons[nt].x_missing_mask) for nt in cons.node_types}
     mask_reg["regulator"][reg_idx, 0] = True
-    batch_reg = apply_feature_mask_with_leakage_guard(cons, mask_ratio=0.0, explicit_node_mask=mask_reg)
-    assert torch.all(batch_reg.masked_data["cpa_factor"].x[cpa_idx, :2] == 0.0)
-    assert torch.all(batch_reg.masked_data["cpa_factor"].x_missing_mask[cpa_idx, :2])
+    _assert_all_three_sanitized(apply_feature_mask_with_leakage_guard(cons, mask_ratio=0.0, explicit_node_mask=mask_reg))
 
-    # 2. Masking cpa_factor NUDT21 col 0 must zero and mask regulator NUDT21 cols :2 and incident edges
+    # 2. Masking cpa_factor NUDT21 col 0 sanitizes gene + regulator + cpa_factor + observation edges
     mask_cpa = {nt: torch.zeros_like(cons[nt].x_missing_mask) for nt in cons.node_types}
     mask_cpa["cpa_factor"][cpa_idx, 0] = True
-    batch_cpa = apply_feature_mask_with_leakage_guard(cons, mask_ratio=0.0, explicit_node_mask=mask_cpa)
-    assert torch.all(batch_cpa.masked_data["regulator"].x[reg_idx, :2] == 0.0)
-    assert torch.all(batch_cpa.masked_data["regulator"].x_missing_mask[reg_idx, :2])
-    er_ei = batch_cpa.masked_data[("population", "expresses_regulator", "regulator")].edge_index
-    er_hit = er_ei[1] == reg_idx
-    assert bool(er_hit.any())
-    assert torch.all(batch_cpa.masked_data[("population", "expresses_regulator", "regulator")].edge_attr[er_hit, :2] == 0.0)
-    assert torch.all(batch_cpa.masked_data[("population", "expresses_regulator", "regulator")].edge_attr_missing_mask[er_hit, :2])
+    _assert_all_three_sanitized(apply_feature_mask_with_leakage_guard(cons, mask_ratio=0.0, explicit_node_mask=mask_cpa))
+
+    # 3. Masking gene Nudt21 col 0 sanitizes gene + regulator + cpa_factor + observation edges
+    mask_gene = {nt: torch.zeros_like(cons[nt].x_missing_mask) for nt in cons.node_types}
+    mask_gene["gene"][gene_idx, 0] = True
+    _assert_all_three_sanitized(apply_feature_mask_with_leakage_guard(cons, mask_ratio=0.0, explicit_node_mask=mask_gene))
 
 
 def test_cis_reg_seed_mask_not_mutated_across_shared_gene(tmp_path: Path):

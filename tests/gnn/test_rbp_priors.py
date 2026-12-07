@@ -100,6 +100,14 @@ def test_preassembled_graph_builder_schema_validity():
         torch.full_like(g[candidate_binding].edge_attr[:, 2], 0.25),
     )
 
+    for etype in (
+        ("regulatory_region", "candidate_binding", "regulator"),
+        ("regulator", "rev_candidate_binding", "regulatory_region"),
+    ):
+        store = g[etype]
+        assert torch.all(store.edge_attr[:, 4] == 0.0)
+        assert not store.edge_attr_missing_mask[:, 4].any()
+
     # Check edge categories
     for etype in g.edge_types:
         assert hasattr(g[etype], "edge_category")
@@ -319,6 +327,8 @@ def test_graph_builder_connects_cnot4_srsf1_srsf2_and_generic_candidate_regulati
         store = g[etype]
         assert store.evidence_tier_id.eq(EVIDENCE_TIER_TO_ID["motif_heuristic"]).all()
         assert torch.allclose(store.edge_attr[:, 2], torch.full_like(store.edge_attr[:, 2], 0.25))
+        assert torch.all(store.edge_attr[:, 4] == 0.0)
+        assert not store.edge_attr_missing_mask[:, 4].any()
         assert store.edge_attr_missing_mask[:, 3].all()
 
 
