@@ -413,8 +413,8 @@ def test_consolidator_cpa_ortholog_add_missing_and_multi_population(tmp_path: Pa
         [
             {"gene_symbol": "Runx1", "mean_umi": 5.0},
             {"gene_symbol": "Runx1", "mean_umi": 8.0},
-            {"gene_symbol": "ENSMUSG00000018819", "mean_umi": 3.0},  # Lsp1 mouse Ensembl
-            {"gene_symbol": "Lsp1", "mean_umi": 4.0},
+            {"gene_symbol": "ENSMUSG00000025089", "mean_umi": 3.0},  # Gfra1 mouse Ensembl
+            {"gene_symbol": "Gfra1", "mean_umi": 4.0},
         ]
     )
     cons_dup = consolidate_prior_with_scpolaseq(
@@ -427,10 +427,10 @@ def test_consolidator_cpa_ortholog_add_missing_and_multi_population(tmp_path: Pa
     assert cons_dup["gene"].node_ids.count("gene:Runx1") == 1
     from utrnnet.priors.orthologs import to_human_symbol
 
-    lsp1_human_symbol = to_human_symbol("Lsp1")
-    assert lsp1_human_symbol is not None
+    gfra1_human_symbol = to_human_symbol("Gfra1")
+    assert gfra1_human_symbol is not None
     assert sum(
-        to_human_symbol(symbol) == lsp1_human_symbol
+        to_human_symbol(symbol) == gfra1_human_symbol
         for symbol in cons_dup["gene"].gene_symbols
     ) == 1
     assert validate_cell_regulatory_state(cons_dup).valid is True
