@@ -11,8 +11,10 @@ from .simplex_field import (
     UTRDecayAbundanceHead,
     UTRNNetV02Output,
     UTRNNetV02SimplexModel,
+    compute_active_pas_mask,
     compute_masked_dirichlet_multinomial_nll,
     compute_masked_simplex_jsd,
+    compute_masked_simplex_with_concentration,
     derive_apa_metrics_from_simplex_torch,
     extract_cis_regulator_pas_incidence,
 )
@@ -27,8 +29,10 @@ __all__ = [
     "UTRNNetHeteroGNN",
     "UTRNNetV02Output",
     "UTRNNetV02SimplexModel",
+    "compute_active_pas_mask",
     "compute_masked_dirichlet_multinomial_nll",
     "compute_masked_simplex_jsd",
+    "compute_masked_simplex_with_concentration",
     "derive_apa_metrics_from_simplex_torch",
     "extract_cis_regulator_pas_incidence",
 ]
