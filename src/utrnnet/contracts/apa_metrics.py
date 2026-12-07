@@ -426,7 +426,8 @@ def derive_apa_metrics_from_simplex(
     Returns:
         Dictionary with `pas_simplex_distribution`, `shortening_index`, `proximal_pas_fraction`,
         `magnetization_rank`, `magnetization_genomic`, `apa_entropy`, `ipa_fraction`, and
-        `extended3p_fraction`.
+        `extended3p_fraction`. Optional metrics whose inputs (`genomic_positions`, `site_classes`)
+        are omitted are returned as `None`.
     """
     p = np.asarray(pas_proportions, dtype=float)
     if p.ndim != 1 or p.size == 0:
@@ -471,15 +472,20 @@ def derive_apa_metrics_from_simplex(
     pos_mask = p > 0.0
     entropy = float(-np.sum(p[pos_mask] * np.log2(p[pos_mask]))) if np.any(pos_mask) else 0.0
 
-    ipa_frac = 0.0
-    ext3p_frac = 0.0
     if site_classes is not None:
+        ipa_sum = 0.0
+        ext3p_sum = 0.0
         for idx, cls_label in enumerate(site_classes):
             low = str(cls_label).strip().lower()
             if "intron" in low or "ipa" in low:
-                ipa_frac += float(p[idx])
+                ipa_sum += float(p[idx])
             elif "extend" in low or "ext3p" in low or "3prime" in low:
-                ext3p_frac += float(p[idx])
+                ext3p_sum += float(p[idx])
+        ipa_frac: Optional[float] = float(np.clip(ipa_sum, 0.0, 1.0))
+        ext3p_frac: Optional[float] = float(np.clip(ext3p_sum, 0.0, 1.0))
+    else:
+        ipa_frac = None
+        ext3p_frac = None
 
     return {
         "pas_simplex_distribution": [float(x) for x in p.tolist()],
@@ -488,6 +494,6 @@ def derive_apa_metrics_from_simplex(
         "magnetization_rank": float(np.clip(m_rank, -1.0, 1.0)),
         "magnetization_genomic": m_gen,
         "apa_entropy": max(0.0, entropy),
-        "ipa_fraction": float(np.clip(ipa_frac, 0.0, 1.0)),
-        "extended3p_fraction": float(np.clip(ext3p_frac, 0.0, 1.0)),
+        "ipa_fraction": ipa_frac,
+        "extended3p_fraction": ext3p_frac,
     }

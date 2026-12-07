@@ -330,8 +330,9 @@ class OrthologBridge:
     """Deterministic `mm10 <-> hg38` bridge rejecting ambiguous or non-1:1 guesswork."""
 
     def __init__(self, records: Iterable[OrthologRecord]) -> None:
-        deduped: list[OrthologRecord] = []
-        seen_exact: set[tuple[str | None, str | None, str | None, str | None, str]] = set()
+        deduped_by_sig: dict[tuple[str | None, str | None, str | None, str | None, str], OrthologRecord] = {}
+        alias_pool_by_sig: dict[tuple[str | None, str | None, str | None, str | None, str], list[str]] = {}
+        seen_alias_ci_by_sig: dict[tuple[str | None, str | None, str | None, str | None, str], set[str]] = {}
         for rec in records:
             sig = (
                 rec.human_symbol,
@@ -340,9 +341,29 @@ class OrthologBridge:
                 _strip_ensembl_version(rec.mouse_ensembl_id) if rec.mouse_ensembl_id else None,
                 rec.homology_type,
             )
-            if sig not in seen_exact:
-                seen_exact.add(sig)
-                deduped.append(rec)
+            if sig not in deduped_by_sig:
+                deduped_by_sig[sig] = rec
+                alias_pool_by_sig[sig] = []
+                seen_alias_ci_by_sig[sig] = set()
+            pool = alias_pool_by_sig[sig]
+            seen_ci = seen_alias_ci_by_sig[sig]
+            for alias in rec.aliases:
+                cleaned = alias.strip()
+                aci = cleaned.upper()
+                if cleaned and aci not in seen_ci:
+                    seen_ci.add(aci)
+                    pool.append(cleaned)
+        deduped: list[OrthologRecord] = [
+            OrthologRecord(
+                human_symbol=rec.human_symbol,
+                mouse_symbol=rec.mouse_symbol,
+                human_ensembl_id=rec.human_ensembl_id,
+                mouse_ensembl_id=rec.mouse_ensembl_id,
+                homology_type=rec.homology_type,
+                aliases=tuple(alias_pool_by_sig[sig]),
+            )
+            for sig, rec in deduped_by_sig.items()
+        ]
         self.records: tuple[OrthologRecord, ...] = tuple(deduped)
 
         self._by_human_sym: dict[str, OrthologRecord] = {}
@@ -384,12 +405,15 @@ class OrthologBridge:
                     self._ambiguous_ens.add(eid)
                 else:
                     self._by_mouse_ens[eid] = rec
+            seen_rec_aliases_ci: set[str] = set()
             for alias in rec.aliases:
                 aci = alias.strip().upper()
-                if not aci:
+                if not aci or aci in seen_rec_aliases_ci:
                     continue
+                seen_rec_aliases_ci.add(aci)
                 if aci in self._by_alias_ci:
-                    self._ambiguous_alias_ci.add(aci)
+                    if self._by_alias_ci[aci] != rec:
+                        self._ambiguous_alias_ci.add(aci)
                 else:
                     self._by_alias_ci[aci] = rec
 
@@ -494,17 +518,29 @@ class OrthologBridge:
         """Look up the unique `OrthologRecord` for a symbol, Ensembl ID, or unambiguous alias."""
         return self._lookup_raw(identifier)
 
-    def _matched_side(self, identifier: str, rec: OrthologRecord) -> Literal["human", "mouse", "alias"]:
+    def _matched_side(self, identifier: str, rec: OrthologRecord) -> Literal["human", "mouse", "alias", "ambiguous"]:
         token = str(identifier).strip()
         eid = _strip_ensembl_version(token)
         if rec.human_ensembl_id and eid == _strip_ensembl_version(rec.human_ensembl_id):
             return "human"
         if rec.mouse_ensembl_id and eid == _strip_ensembl_version(rec.mouse_ensembl_id):
             return "mouse"
-        ci = token.upper()
-        if rec.human_symbol and ci == rec.human_symbol.upper():
+        eq_h = bool(rec.human_symbol and token == rec.human_symbol)
+        eq_m = bool(rec.mouse_symbol and token == rec.mouse_symbol)
+        if eq_h and eq_m:
+            return "ambiguous"
+        if eq_h:
             return "human"
-        if rec.mouse_symbol and ci == rec.mouse_symbol.upper():
+        if eq_m:
+            return "mouse"
+        ci = token.upper()
+        ci_h = bool(rec.human_symbol and ci == rec.human_symbol.upper())
+        ci_m = bool(rec.mouse_symbol and ci == rec.mouse_symbol.upper())
+        if ci_h and ci_m:
+            return "ambiguous"
+        if ci_h:
+            return "human"
+        if ci_m:
             return "mouse"
         return "alias"
 
@@ -533,7 +569,7 @@ class OrthologBridge:
             return None
 
         side = self._matched_side(token, rec)
-        if side == "mouse" and rec.homology_type != "one2one":
+        if side in ("mouse", "ambiguous") and rec.homology_type != "one2one":
             if strict:
                 raise ValueError(
                     f"Mouse gene {identifier!r} has homology_type={rec.homology_type!r} (no 1:1 human ortholog)"
@@ -570,7 +606,7 @@ class OrthologBridge:
             return None
 
         side = self._matched_side(token, rec)
-        if side == "human" and rec.homology_type != "one2one":
+        if side in ("human", "ambiguous") and rec.homology_type != "one2one":
             if strict:
                 raise ValueError(
                     f"Human gene {identifier!r} has homology_type={rec.homology_type!r} (no 1:1 mouse ortholog)"

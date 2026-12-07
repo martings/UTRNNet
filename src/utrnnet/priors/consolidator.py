@@ -173,7 +173,11 @@ def consolidate_prior_with_scpolaseq(
 
             if add_missing_genes and unmatched_rows:
                 for sym, r in unmatched_rows:
-                    new_idx = _append_gene_node(g, sym)
+                    existing = _resolve_gene_symbol(sym, gene_symbols)
+                    if existing is not None:
+                        gene_map[existing] = r
+                        continue
+                    _append_gene_node(g, sym)
                     gene_symbols.append(sym)
                     gene_map[sym] = r
 
@@ -327,6 +331,11 @@ def _resolve_gene_symbol(identifier: str, existing_symbols: Sequence[str]) -> st
         cand = fn(token)
         if cand is not None and cand in existing_symbols:
             return cand
+    target_h = to_human_symbol(token)
+    if target_h is not None:
+        for existing in existing_symbols:
+            if to_human_symbol(existing) == target_h:
+                return existing
     return None
 
 

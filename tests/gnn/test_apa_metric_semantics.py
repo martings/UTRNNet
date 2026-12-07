@@ -207,10 +207,12 @@ def test_v02_simplex_ipa_and_extended3p_metrics():
     with pytest.raises(ValueError, match="sum to 1.0"):
         validate_apa_metric_semantics("pas_simplex_distribution", [0.2, 0.2])
 
-    # Omitting genomic_positions must leave magnetization_genomic as None rather than substituting rank magnetization
+    # Omitting genomic_positions or site_classes must leave those optional metrics as None
     no_pos = derive_apa_metrics_from_simplex([0.0, 1.0, 0.0])
     assert no_pos["magnetization_rank"] == pytest.approx(0.0)
     assert no_pos["magnetization_genomic"] is None
+    assert no_pos["ipa_fraction"] is None
+    assert no_pos["extended3p_fraction"] is None
 
     # Reject non-finite or non-1D genomic_positions
     for bad_pos in ([float("nan"), 1.0], [float("inf"), 1.0], [[0.0, 1.0]]):

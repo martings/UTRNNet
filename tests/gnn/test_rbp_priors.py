@@ -407,3 +407,22 @@ def test_consolidator_cpa_ortholog_add_missing_and_multi_population(tmp_path: Pa
     reloaded = load_hetero_data(pt_path)
     for etype in reloaded.edge_types:
         assert reloaded[etype].is_candidate_only.shape[0] == reloaded[etype].edge_index.shape[1]
+
+    # Repeated non-template gene rows (e.g., two Runx1 rows, or Ensembl ID + symbol) must not duplicate node IDs
+    dup_gene_df = pd.DataFrame(
+        [
+            {"gene_symbol": "Runx1", "mean_umi": 5.0},
+            {"gene_symbol": "Runx1", "mean_umi": 8.0},
+            {"gene_symbol": "ENSMUSG00000018819", "mean_umi": 3.0},  # Lsp1 mouse Ensembl
+            {"gene_symbol": "Lsp1", "mean_umi": 4.0},
+        ]
+    )
+    cons_dup = consolidate_prior_with_scpolaseq(
+        g_prior,
+        gene_expression_by_population=dup_gene_df,
+        population_name="PopDup",
+        add_missing_genes=True,
+    )
+    assert cons_dup["gene"].gene_symbols.count("Runx1") == 1
+    assert cons_dup["gene"].node_ids.count("gene:Runx1") == 1
+    assert validate_cell_regulatory_state(cons_dup).valid is True

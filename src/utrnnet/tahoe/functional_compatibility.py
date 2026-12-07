@@ -219,26 +219,31 @@ def evaluate_domain_compatibility(
 
     low_score = compatibility_score < min_compatibility_score
     low_jaccard = shared_jaccard < min_shared_gene_jaccard
-    is_ood = low_score or low_jaccard
+    no_evaluable_programs = len(valid_corrs) == 0
+    is_ood = low_score or low_jaccard or no_evaluable_programs
 
-    if is_ood:
-        if low_score and low_jaccard:
-            warnings.append(
-                f"Functional compatibility score ({compatibility_score:.3f} < {min_compatibility_score:.3f}) "
-                f"and shared gene Jaccard overlap ({shared_jaccard:.2%} < {min_shared_gene_jaccard:.2%}) mark comparison "
-                f"OUT-OF-DOMAIN. Inferred responses must not be claimed as observed primary cell measurements."
-            )
-        elif low_score:
-            warnings.append(
-                f"Functional compatibility score ({compatibility_score:.3f} < {min_compatibility_score:.3f}) marks comparison "
-                f"OUT-OF-DOMAIN. Inferred responses must not be claimed as observed primary cell measurements."
-            )
-        else:
-            warnings.append(
-                f"Shared gene Jaccard overlap ({shared_jaccard:.2%} < {min_shared_gene_jaccard:.2%}) marks comparison "
-                f"OUT-OF-DOMAIN (functional compatibility score={compatibility_score:.3f}). "
-                f"Inferred responses must not be claimed as observed primary cell measurements."
-            )
+    if no_evaluable_programs:
+        warnings.append(
+            "Insufficient functional evidence: zero non-cell-cycle functional programs had >= 3 shared genes "
+            "(marking comparison OUT-OF-DOMAIN). Inferred responses must not be claimed as observed primary cell measurements."
+        )
+    if low_score and low_jaccard:
+        warnings.append(
+            f"Functional compatibility score ({compatibility_score:.3f} < {min_compatibility_score:.3f}) "
+            f"and shared gene Jaccard overlap ({shared_jaccard:.2%} < {min_shared_gene_jaccard:.2%}) mark comparison "
+            f"OUT-OF-DOMAIN. Inferred responses must not be claimed as observed primary cell measurements."
+        )
+    elif low_score:
+        warnings.append(
+            f"Functional compatibility score ({compatibility_score:.3f} < {min_compatibility_score:.3f}) marks comparison "
+            f"OUT-OF-DOMAIN. Inferred responses must not be claimed as observed primary cell measurements."
+        )
+    elif low_jaccard:
+        warnings.append(
+            f"Shared gene Jaccard overlap ({shared_jaccard:.2%} < {min_shared_gene_jaccard:.2%}) marks comparison "
+            f"OUT-OF-DOMAIN (functional compatibility score={compatibility_score:.3f}). "
+            f"Inferred responses must not be claimed as observed primary cell measurements."
+        )
 
     return DomainCompatibilityAssessment(
         reference_context=reference_context,

@@ -181,3 +181,60 @@ def test_ambiguous_ortholog_aliases_blocked_and_phase1_tsv_schema(tmp_path: Path
     assert tsv_bridge.to_human_symbol("Ddit3-1") is None
     assert tsv_bridge.to_human_symbol("ENSMUSG00000116429") is None
     assert tsv_bridge.to_human_symbol("4933401J01Rik") is None
+
+    # 1. Identical normalized records merge aliases instead of discarding later rows
+    merged_bridge = OrthologBridge(
+        [
+            OrthologRecord(
+                human_symbol="MERGE_G",
+                mouse_symbol="MergeG",
+                human_ensembl_id="ENSG00000000201",
+                mouse_ensembl_id="ENSMUSG00000000201",
+                homology_type="one2one",
+            ),
+            OrthologRecord(
+                human_symbol="MERGE_G",
+                mouse_symbol="MergeG",
+                human_ensembl_id="ENSG00000000201.4",
+                mouse_ensembl_id="ENSMUSG00000000201.2",
+                homology_type="one2one",
+                aliases=("AliasMerge",),
+            ),
+        ]
+    )
+    assert merged_bridge.to_human_symbol("AliasMerge") == "MERGE_G"
+
+    # 2. Repeated case-variant aliases within the same record must not self-conflict
+    self_alias_bridge = OrthologBridge(
+        [
+            OrthologRecord(
+                human_symbol="SELF_G",
+                mouse_symbol="SelfG",
+                human_ensembl_id="ENSG00000000301",
+                mouse_ensembl_id="ENSMUSG00000000301",
+                homology_type="one2one",
+                aliases=("AliasSame", "aliassame"),
+            )
+        ]
+    )
+    assert self_alias_bridge.is_ambiguous("SelfG") is False
+    assert self_alias_bridge.to_human_symbol("AliasSame") == "SELF_G"
+    assert self_alias_bridge.to_mouse_symbol("SELF_G") == "SelfG"
+
+    # 3. Non-1:1 case-only symbols: exact match resolves intended species; wrong case or ambiguous fails closed
+    case_m2m_bridge = OrthologBridge(
+        [
+            OrthologRecord(
+                human_symbol="GENE",
+                mouse_symbol="Gene",
+                human_ensembl_id="ENSG00000000401",
+                mouse_ensembl_id="ENSMUSG00000000401",
+                homology_type="many2many",
+            )
+        ]
+    )
+    assert case_m2m_bridge.to_human_symbol("GENE") == "GENE"
+    assert case_m2m_bridge.to_human_symbol("Gene") is None
+    assert case_m2m_bridge.to_human_symbol("gene") is None
+    assert case_m2m_bridge.to_mouse_symbol("Gene") == "Gene"
+    assert case_m2m_bridge.to_mouse_symbol("GENE") is None

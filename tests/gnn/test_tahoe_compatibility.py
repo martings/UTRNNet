@@ -207,3 +207,15 @@ def test_human_ensembl_normalization_and_jaccard_ood_warning():
     joined = " ".join(jaccard_ood.safeguard_warnings)
     assert "Shared gene Jaccard overlap" in joined
     assert "< 0.500" not in joined
+
+    # Identical single-gene maps with zero evaluable non-cell-cycle programs must be rejected as OOD
+    no_prog = evaluate_domain_compatibility(
+        {"ELAVL1": 2.0},
+        {"Elavl1": 2.0},
+        reference_species="human",
+        target_species="mouse",
+        use_ortholog_bridge=True,
+        programs=MAMMARY_EPITHELIAL_PROGRAMS,
+    )
+    assert no_prog.is_out_of_domain is True
+    assert any("Insufficient functional evidence" in w for w in no_prog.safeguard_warnings)
