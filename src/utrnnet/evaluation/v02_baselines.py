@@ -6,11 +6,11 @@ import json
 from pathlib import Path
 from typing import Any
 import numpy as np
+from scipy.stats import rankdata
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch_geometric.data import HeteroData
-from torch_geometric.utils import softmax as pyg_softmax
 
 from utrnnet.data.factorized_mammary import (
     FactorizedMammaryBatch,
@@ -22,6 +22,7 @@ from utrnnet.models.simplex_field import (
     UTRNNetV02SimplexModel,
     compute_masked_dirichlet_multinomial_nll,
     compute_masked_simplex_jsd,
+    compute_masked_simplex_with_concentration,
     derive_apa_metrics_from_simplex_torch,
 )
 from utrnnet.training.trainer import resolve_device, set_reproducible_seed
@@ -97,10 +98,13 @@ def _pearson_corr(x: np.ndarray, y: np.ndarray) -> float:
 
 
 def _spearman_corr(x: np.ndarray, y: np.ndarray) -> float:
+    """Tie-aware Spearman rank correlation using average tie ranking."""
     if x.size < 2:
         return 0.0
-    rx = np.argsort(np.argsort(x, kind="mergesort"), kind="mergesort").astype(np.float64)
-    ry = np.argsort(np.argsort(y, kind="mergesort"), kind="mergesort").astype(np.float64)
+    if np.all(x == x[0]) or np.all(y == y[0]):
+        return 0.0
+    rx = rankdata(x, method="average").astype(np.float64)
+    ry = rankdata(y, method="average").astype(np.float64)
     return _pearson_corr(rx, ry)
 
 
@@ -160,15 +164,17 @@ def evaluate_v02_predictions(
     y_pas = dataset.pas_counts.cpu().to(torch.float32)
     m_pas = dataset.pas_reliable_mask.cpu().to(torch.bool)
     g_mask = dataset.gene_eval_mask.cpu().to(torch.bool)
+    g_abund_mask = dataset.gene_abundance_eval_mask.cpu().to(torch.bool)
     idx_g = dataset.pas_to_gene_idx.cpu().to(torch.long)
     r_pos = dataset.pas_rank_pos.cpu().to(torch.float32)
     x_pos = dataset.pas_relative_pos.cpu().to(torch.float32)
     s_cls = dataset.pas_site_class.cpu().to(torch.long)
-    tgt_log1p_mu = dataset.gene_log1p_cp10k.cpu().to(torch.float32)
+    raw_gene_counts = dataset.gene_counts.cpu().to(torch.float32).clamp(min=0.0)
+    tgt_log1p_mu = torch.log1p(raw_gene_counts)
 
     bsz, n_genes = tgt_log1p_mu.shape
 
-    # Empirical reliable simplex
+    # Empirical reliable simplex & complete-gene reliability support
     y_rel = torch.where(m_pas, y_pas.clamp(min=0.0), torch.zeros_like(y_pas))
     Y_g = torch.zeros((bsz, n_genes), dtype=torch.float32)
     n_rel_g = torch.zeros((bsz, n_genes), dtype=torch.float32)
@@ -177,7 +183,8 @@ def evaluate_v02_predictions(
     n_rel_g.index_add_(1, idx_g, m_pas.to(torch.float32))
     n_tot_g.index_add_(1, idx_g, torch.ones_like(y_pas))
 
-    valid_apa_gene = g_mask & (n_rel_g > 0.0) & (Y_g >= min_gene_umi) & (n_tot_g >= 2.0)
+    all_pas_reliable = (n_tot_g > 0.0) & (n_rel_g == n_tot_g)
+    valid_apa_gene = g_mask & all_pas_reliable & (Y_g >= min_gene_umi) & (n_tot_g >= 2.0)
 
     p_emp = torch.where(
         m_pas & (Y_g[:, idx_g] > 0.0),
@@ -198,7 +205,7 @@ def evaluate_v02_predictions(
             y_pas,
             idx_g,
             pas_reliable_mask=m_pas,
-            gene_eval_mask=g_mask,
+            gene_eval_mask=g_mask & all_pas_reliable,
             n_genes=n_genes,
             min_gene_umi=min_gene_umi,
         ).item()
@@ -229,17 +236,17 @@ def evaluate_v02_predictions(
     else:
         si_p = si_s = mg_p = mg_s = ip_p = ip_s = 0.0
 
-    # Gene expression MSE
-    if bool(g_mask.any()):
-        log1p_mu_mse = float(F.mse_loss(log1p_mu_c[g_mask], tgt_log1p_mu[g_mask]).item())
+    # Gene expression MSE (restricted to non-overlapping target genes via gene_abundance_eval_mask)
+    if bool(g_abund_mask.any()):
+        log1p_mu_mse = float(F.mse_loss(log1p_mu_c[g_abund_mask], tgt_log1p_mu[g_abund_mask]).item())
     else:
         log1p_mu_mse = 0.0
 
-    # Isoform expected availability MSE on reliable sites
-    valid_site = m_pas & g_mask[:, idx_g] & (Y_g[:, idx_g] >= 1.0)
+    # Isoform expected availability MSE restricted strictly to completely reliable genes
+    valid_site = m_pas & all_pas_reliable[:, idx_g] & g_abund_mask[:, idx_g] & (Y_g[:, idx_g] >= 1.0)
     if bool(valid_site.any()):
         mu_pred_iso = torch.expm1(log1p_mu_c.clamp(max=15.0))[:, idx_g] * pas_probs_c
-        mu_true_iso = torch.expm1(tgt_log1p_mu.clamp(max=15.0))[:, idx_g] * p_emp
+        mu_true_iso = raw_gene_counts[:, idx_g] * p_emp
         log1p_iso_mse = float(
             F.mse_loss(torch.log1p(mu_pred_iso[valid_site]), torch.log1p(mu_true_iso[valid_site])).item()
         )
@@ -315,9 +322,10 @@ class ZeroDeltaBaseline:
         has_obs = g_sum[idx_g] > 0.0
         self.mean_pas_probs = torch.where(has_obs, y_sum / g_sum[idx_g].clamp(min=1.0), uniform_p)
 
-        # Mean expression per gene (fallback to global training mean for unseen genes)
-        g_count = g_mask.to(torch.float32).sum(dim=0)
-        g_expr_sum = (train_ds.gene_log1p_cp10k.cpu() * g_mask.to(torch.float32)).sum(dim=0)
+        # Mean expression rate (CP10k) per gene (fallback to global training mean for unseen genes)
+        g_abund = train_ds.gene_abundance_eval_mask.cpu().to(torch.bool)
+        g_count = g_abund.to(torch.float32).sum(dim=0)
+        g_expr_sum = (train_ds.gene_log1p_cp10k.cpu() * g_abund.to(torch.float32)).sum(dim=0)
         global_mean = float(g_expr_sum.sum() / g_count.sum().clamp(min=1.0))
         self.mean_log1p_mu = torch.where(g_count > 0.0, g_expr_sum / g_count.clamp(min=1.0), torch.full((n_genes,), global_mean))
         return self
@@ -326,9 +334,16 @@ class ZeroDeltaBaseline:
         if self.mean_pas_probs is None or self.mean_log1p_mu is None:
             raise RuntimeError("ZeroDeltaBaseline must be fit before calling predict().")
         n = len(ds)
-        probs = self.mean_pas_probs.unsqueeze(0).expand(n, -1).clone()
-        alpha = probs * self.default_concentration
-        log1p_mu = self.mean_log1p_mu.unsqueeze(0).expand(n, -1).clone()
+        idx_g = ds.pas_to_gene_idx.cpu().to(torch.long)
+        n_genes = self.mean_log1p_mu.shape[0]
+        logits_const = torch.log(self.mean_pas_probs.clamp(min=1e-6)).unsqueeze(0).expand(n, -1)
+        total_conc = torch.full((n, n_genes), self.default_concentration, dtype=torch.float32)
+        alpha, probs = compute_masked_simplex_with_concentration(
+            logits_const, total_conc, idx_g, ds.pas_reliable_mask.cpu(), min_concentration=0.05
+        )
+        exposure = (ds.total_umi_per_sample.cpu().view(n, 1) / 1e4).clamp(min=1e-6)
+        mu_raw = torch.expm1(self.mean_log1p_mu.unsqueeze(0).expand(n, -1).clamp(max=15.0)) * exposure
+        log1p_mu = torch.log1p(mu_raw)
         return probs, alpha, log1p_mu
 
 
@@ -392,13 +407,14 @@ class RidgeRegressionBaseline:
             w_pas[:, p_idx] = sol[:-1]
             b_pas[p_idx] = sol[-1]
 
-        # Solve per-gene Ridge for log1p_mu
+        # Solve per-gene Ridge for depth-normalized log1p_cp10k (masked by gene_abundance_eval_mask)
+        g_abund = train_ds.gene_abundance_eval_mask.cpu().to(torch.bool)
         tgt_expr = train_ds.gene_log1p_cp10k.cpu().to(torch.float32)
-        self.fallback_expr = float(tgt_expr[g_mask].mean().item()) if bool(g_mask.any()) else 0.0
+        self.fallback_expr = float(tgt_expr[g_abund].mean().item()) if bool(g_abund.any()) else 0.0
         w_gene = torch.zeros((d_in, n_genes), dtype=torch.float32)
         b_gene = torch.full((n_genes,), self.fallback_expr, dtype=torch.float32)
         for g_idx in range(n_genes):
-            rows = g_mask[:, g_idx]
+            rows = g_abund[:, g_idx]
             if int(rows.sum()) < 2:
                 continue
             xa = x_aug[rows]
@@ -420,10 +436,15 @@ class RidgeRegressionBaseline:
         x_norm = (self._features(ds) - self.x_mean) / self.x_std
         logits = x_norm @ self.w_pas + self.b_pas.unsqueeze(0)
         idx_g = ds.pas_to_gene_idx.cpu().to(torch.long)
+        n_samp = x_norm.shape[0]
         n_genes = ds.gene_log1p_cp10k.shape[1]
-        probs = pyg_softmax(logits.transpose(0, 1), idx_g, num_nodes=n_genes, dim=0).transpose(0, 1)
-        alpha = F.softplus(logits) + 0.05
-        log1p_mu = (x_norm @ self.w_gene + self.b_gene.unsqueeze(0)).clamp(min=0.0)
+        total_conc = torch.full((n_samp, n_genes), self.default_concentration, dtype=torch.float32)
+        alpha, probs = compute_masked_simplex_with_concentration(
+            logits, total_conc, idx_g, ds.pas_reliable_mask.cpu(), min_concentration=0.05
+        )
+        log1p_cp10k = (x_norm @ self.w_gene + self.b_gene.unsqueeze(0)).clamp(min=0.0, max=15.0)
+        exposure = (ds.total_umi_per_sample.cpu().view(n_samp, 1) / 1e4).clamp(min=1e-6)
+        log1p_mu = torch.log1p(torch.expm1(log1p_cp10k) * exposure)
         return probs, alpha, log1p_mu
 
 
@@ -505,10 +526,13 @@ class NonGraphMLPBaseline(nn.Module):
 
         logits = self.pas_head(pas_pair).squeeze(-1)
         idx_g = batch.pas_to_gene_idx.to(dev)
-        pas_probs = pyg_softmax(logits.transpose(0, 1), idx_g, num_nodes=n_genes, dim=0).transpose(0, 1)
         total_conc = F.softplus(self.conc_head(gene_pair).squeeze(-1)) + 1.0
-        alpha = total_conc[:, idx_g] * pas_probs + self.min_concentration
-        log1p_mu_gene = F.softplus(self.gene_head(gene_pair).squeeze(-1).clamp(min=-15.0, max=15.0))
+        alpha, pas_probs = compute_masked_simplex_with_concentration(
+            logits, total_conc, idx_g, batch.pas_reliable_mask, min_concentration=self.min_concentration
+        )
+        log1p_cp10k = F.softplus(self.gene_head(gene_pair).squeeze(-1).clamp(min=-15.0, max=15.0))
+        exposure = (batch.total_umi_per_sample.to(dev).view(bsz, 1) / 1e4).clamp(min=1e-6)
+        log1p_mu_gene = torch.log1p(torch.expm1(log1p_cp10k) * exposure)
         return logits, alpha, pas_probs, log1p_mu_gene
 
 
@@ -541,14 +565,17 @@ def _train_and_eval_v02_model(
                 b.pas_relative_pos,
                 b.pas_rank_pos,
                 b.pas_site_class,
+                pas_reliable_mask=b.pas_reliable_mask,
+                total_umi_per_sample=b.total_umi_per_sample,
             )
             loss, _ = model.compute_loss(
                 out,
                 pas_counts=b.pas_counts,
-                gene_log1p_cp10k=b.gene_log1p_cp10k,
                 pas_to_gene_idx=b.pas_to_gene_idx,
+                gene_counts=b.gene_counts,
                 pas_reliable_mask=b.pas_reliable_mask,
                 gene_eval_mask=b.gene_eval_mask,
+                gene_abundance_eval_mask=b.gene_abundance_eval_mask,
             )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=2.0)
@@ -570,6 +597,8 @@ def _train_and_eval_v02_model(
                 b.pas_relative_pos,
                 b.pas_rank_pos,
                 b.pas_site_class,
+                pas_reliable_mask=b.pas_reliable_mask,
+                total_umi_per_sample=b.total_umi_per_sample,
             )
             probs_all.append(out.pas_probs.cpu())
             alpha_all.append(out.pas_concentrations.cpu())
@@ -620,8 +649,9 @@ def _train_and_eval_non_graph_mlp(
             jsd = compute_masked_simplex_jsd(
                 pas_probs, b.pas_counts, b.pas_to_gene_idx, b.pas_reliable_mask, b.gene_eval_mask, n_genes=n_genes, min_gene_umi=10.0
             )
-            g_mask = b.gene_eval_mask
-            expr_loss = F.huber_loss(log1p_mu[g_mask], b.gene_log1p_cp10k[g_mask], delta=1.0) if bool(g_mask.any()) else log1p_mu.sum() * 0.0
+            g_mask = b.gene_abundance_eval_mask if b.gene_abundance_eval_mask is not None else b.gene_eval_mask
+            tgt_raw_log1p = torch.log1p(b.gene_counts.clamp(min=0.0))
+            expr_loss = F.huber_loss(log1p_mu[g_mask], tgt_raw_log1p[g_mask], delta=1.0) if bool(g_mask.any()) else log1p_mu.sum() * 0.0
             loss = dm + 0.5 * jsd + 4.0 * expr_loss
             loss.backward()
             torch.nn.utils.clip_grad_norm_(mlp.parameters(), max_norm=2.0)

@@ -8,19 +8,27 @@ import torch
 import torch.nn.functional as F
 
 from utrnnet.contracts.apa_metrics import derive_apa_metrics_from_simplex
+from utrnnet.contracts.schema import AMBIGUITY_STATUS_TO_CODE, EVIDENCE_TIER_FACTORS
 from utrnnet.data import (
     FactorizedMammaryDataset,
+    build_mammary_scaffold_from_bundle,
     build_synthetic_mammary_cohort,
     create_factorized_mammary_loader,
 )
 from utrnnet.evaluation import (
+    NonGraphMLPBaseline,
+    RidgeRegressionBaseline,
     V02BenchmarkConfig,
+    ZeroDeltaBaseline,
+    evaluate_v02_predictions,
     run_v02_simplex_benchmark,
 )
+from utrnnet.evaluation.v02_baselines import _spearman_corr
 from utrnnet.models import (
     UTRNNetV02SimplexModel,
     compute_masked_dirichlet_multinomial_nll,
     compute_masked_simplex_jsd,
+    compute_masked_simplex_with_concentration,
     derive_apa_metrics_from_simplex_torch,
 )
 from utrnnet.training import set_reproducible_seed
@@ -278,11 +286,11 @@ def test_utr_decay_coupling_zfp36_distal_vs_proximal_escape():
     )
     model_nocoup.eval()
     with torch.no_grad():
-        mu_nc_dist, _, _, _, _, surv_dist, *_ = model_nocoup.abundance_head(
+        mu_nc_dist, _, _, _, _, _, surv_dist, *_ = model_nocoup.abundance_head(
             z_dict["gene"], z_dict["pas"], probs_distal, batch.state_vectors, r_high_zfp36, v_iv,
             batch.pas_to_gene_idx, batch.pas_relative_pos, batch.pas_site_class, cis_ei, cis_ew
         )
-        mu_nc_prox, _, _, _, _, surv_prox, *_ = model_nocoup.abundance_head(
+        mu_nc_prox, _, _, _, _, _, surv_prox, *_ = model_nocoup.abundance_head(
             z_dict["gene"], z_dict["pas"], probs_proximal, batch.state_vectors, r_high_zfp36, v_iv,
             batch.pas_to_gene_idx, batch.pas_relative_pos, batch.pas_site_class, cis_ei, cis_ew
         )
@@ -451,3 +459,328 @@ def test_bundle_metacell_and_cell_loader_tier_a_tier_b_and_smoke_benchmark():
     for name, m in report.metrics_by_model.items():
         assert np.isfinite(m.jsd), f"{name} JSD non-finite"
         assert np.isfinite(m.log1p_mu_mse), f"{name} log1p_mu_mse non-finite"
+
+
+def test_chunked_attention_parity_and_gradients():
+    """Verify two-pass memory-bounded chunked attention matches unchunked forward outputs and gradients."""
+    set_reproducible_seed(17)
+    scaffold, datasets = build_synthetic_mammary_cohort(n_genes=6, n_train=8, n_val=4, n_test=4, seed=17)
+    batch = datasets["train"].as_batch([0, 1, 2, 3])
+
+    model_full = UTRNNetV02SimplexModel(
+        hidden_channels=32,
+        state_dim=int(batch.state_vectors.shape[1]),
+        num_layers=2,
+        heads=4,
+        dropout=0.0,
+        scaffold_graph=scaffold,
+        edge_chunk_size=100_000,
+    )
+    model_chunked = UTRNNetV02SimplexModel(
+        hidden_channels=32,
+        state_dim=int(batch.state_vectors.shape[1]),
+        num_layers=2,
+        heads=4,
+        dropout=0.0,
+        scaffold_graph=scaffold,
+        edge_chunk_size=3,  # Force multi-chunk attention across all edge types
+    )
+    model_chunked.load_state_dict(model_full.state_dict())
+    model_full.eval()
+    model_chunked.eval()
+
+    out_full = model_full(
+        scaffold,
+        batch.state_vectors,
+        batch.regulator_dosage,
+        batch.pas_to_gene_idx,
+        batch.pas_relative_pos,
+        batch.pas_rank_pos,
+        batch.pas_site_class,
+        pas_reliable_mask=batch.pas_reliable_mask,
+        total_umi_per_sample=batch.total_umi_per_sample,
+    )
+    out_chk = model_chunked(
+        scaffold,
+        batch.state_vectors,
+        batch.regulator_dosage,
+        batch.pas_to_gene_idx,
+        batch.pas_relative_pos,
+        batch.pas_rank_pos,
+        batch.pas_site_class,
+        pas_reliable_mask=batch.pas_reliable_mask,
+        total_umi_per_sample=batch.total_umi_per_sample,
+    )
+
+    assert torch.allclose(out_full.pas_logits, out_chk.pas_logits, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(out_full.pas_probs, out_chk.pas_probs, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(out_full.pas_concentrations, out_chk.pas_concentrations, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(out_full.log1p_mu_gene, out_chk.log1p_mu_gene, atol=1e-5, rtol=1e-5)
+
+    loss_f, _ = model_full.compute_loss(
+        out_full,
+        pas_counts=batch.pas_counts,
+        pas_to_gene_idx=batch.pas_to_gene_idx,
+        gene_counts=batch.gene_counts,
+        pas_reliable_mask=batch.pas_reliable_mask,
+        gene_eval_mask=batch.gene_eval_mask,
+        gene_abundance_eval_mask=batch.gene_abundance_eval_mask,
+    )
+    loss_c, _ = model_chunked.compute_loss(
+        out_chk,
+        pas_counts=batch.pas_counts,
+        pas_to_gene_idx=batch.pas_to_gene_idx,
+        gene_counts=batch.gene_counts,
+        pas_reliable_mask=batch.pas_reliable_mask,
+        gene_eval_mask=batch.gene_eval_mask,
+        gene_abundance_eval_mask=batch.gene_abundance_eval_mask,
+    )
+    loss_f.backward()
+    loss_c.backward()
+
+    for (n1, p1), (n2, p2) in zip(model_full.named_parameters(), model_chunked.named_parameters()):
+        assert n1 == n2
+        if p1.grad is not None or p2.grad is not None:
+            assert p1.grad is not None and p2.grad is not None
+            assert torch.allclose(p1.grad, p2.grad, atol=1e-4, rtol=1e-4), f"Gradient mismatch in {n1}"
+
+
+def test_partial_pas_masking_zero_gradient_and_dirichlet_mean_consistency():
+    """Verify partial PAS masking zeroes masked-site probs/grads and E[Dir(alpha)] == pas_probs across models."""
+    set_reproducible_seed(23)
+    scaffold, datasets = build_synthetic_mammary_cohort(n_genes=4, n_train=12, n_val=4, n_test=4, seed=23)
+    train_ds = datasets["train"]
+    n_genes = int(scaffold["gene"].x.shape[0])
+    n_pas = int(scaffold["pas"].x.shape[0])
+
+    # Create partially masked reliability on gene 0 ([True, False, True]) and fully masked gene 1 ([False, False, False])
+    partial_mask = torch.ones_like(train_ds.pas_reliable_mask)
+    partial_mask[:, 1] = False
+    partial_mask[:, 3:6] = False
+    masked_ds = FactorizedMammaryDataset(
+        sample_ids=train_ds.sample_ids,
+        state_vectors=train_ds.state_vectors,
+        regulator_dosage=train_ds.regulator_dosage,
+        pas_counts=train_ds.pas_counts,
+        pas_reliable_mask=partial_mask,
+        gene_counts=train_ds.gene_counts,
+        gene_log1p_cp10k=train_ds.gene_log1p_cp10k,
+        gene_eval_mask=train_ds.gene_eval_mask,
+        gene_abundance_eval_mask=train_ds.gene_abundance_eval_mask,
+        pas_to_gene_idx=train_ds.pas_to_gene_idx,
+        pas_relative_pos=train_ds.pas_relative_pos,
+        pas_rank_pos=train_ds.pas_rank_pos,
+        pas_site_class=train_ds.pas_site_class,
+        total_umi_per_sample=train_ds.total_umi_per_sample,
+        scaffold_graph=scaffold,
+    )
+
+    # 1. Exact zero gradient through compute_masked_simplex_with_concentration + DM NLL on partially masked site
+    logits = torch.randn((2, n_pas), dtype=torch.float32, requires_grad=True)
+    conc = torch.full((2, n_genes), 8.0, dtype=torch.float32)
+    alpha, probs = compute_masked_simplex_with_concentration(
+        logits, conc, train_ds.pas_to_gene_idx, partial_mask[:2], min_concentration=0.05
+    )
+    assert torch.all(alpha[:, 1] == 0.0)
+    assert torch.all(probs[:, 1] == 0.0)
+    # Exact E[Dir(alpha)] == probs
+    alpha_sum = torch.zeros((2, n_genes), dtype=torch.float32).index_add_(1, train_ds.pas_to_gene_idx, alpha)
+    assert torch.allclose(alpha / alpha_sum[:, train_ds.pas_to_gene_idx], probs, atol=1e-6)
+
+    dm_loss = compute_masked_dirichlet_multinomial_nll(
+        alpha, train_ds.pas_counts[:2], train_ds.pas_to_gene_idx, partial_mask[:2], n_genes=n_genes
+    )
+    dm_loss.backward()
+    assert logits.grad is not None
+    assert torch.all(logits.grad[:, 1] == 0.0)
+    assert torch.all(logits.grad[:, 3:6] == 0.0)
+
+    # 2. Verify UTRNNetV02SimplexModel head masking and exact Dirichlet mean
+    batch = masked_ds.as_batch([0, 1])
+    model = UTRNNetV02SimplexModel(
+        hidden_channels=32, state_dim=int(batch.state_vectors.shape[1]), dropout=0.0, scaffold_graph=scaffold
+    )
+    out = model(
+        scaffold,
+        batch.state_vectors,
+        batch.regulator_dosage,
+        batch.pas_to_gene_idx,
+        batch.pas_relative_pos,
+        batch.pas_rank_pos,
+        batch.pas_site_class,
+        pas_reliable_mask=batch.pas_reliable_mask,
+        total_umi_per_sample=batch.total_umi_per_sample,
+    )
+    assert torch.all(out.pas_probs[:, 1] == 0.0)
+    assert torch.all(out.pas_concentrations[:, 1] == 0.0)
+    v2_sum = torch.zeros((2, n_genes), dtype=torch.float32).index_add_(
+        1, batch.pas_to_gene_idx, out.pas_concentrations
+    )
+    assert torch.allclose(out.pas_concentrations / v2_sum[:, batch.pas_to_gene_idx], out.pas_probs, atol=1e-6)
+
+    # 3. Verify Ridge & NonGraphMLP baselines also satisfy E[Dir(alpha)] == probs and mask unreliable sites
+    ridge = RidgeRegressionBaseline(alpha=5.0).fit(masked_ds)
+    rp, ra, _ = ridge.predict(masked_ds)
+    assert torch.all(rp[:, 1] == 0.0) and torch.all(ra[:, 1] == 0.0)
+    r_sum = torch.zeros((len(masked_ds), n_genes), dtype=torch.float32).index_add_(1, masked_ds.pas_to_gene_idx, ra)
+    assert torch.allclose(ra / r_sum[:, masked_ds.pas_to_gene_idx], rp, atol=1e-6)
+
+    mlp = NonGraphMLPBaseline(
+        state_dim=int(batch.state_vectors.shape[1]),
+        n_reg_total=int(batch.regulator_dosage.shape[1]),
+        pas_in_dim=int(scaffold["pas"].x.shape[1]),
+        gene_in_dim=int(scaffold["gene"].x.shape[1]),
+        hidden_channels=32,
+        dropout=0.0,
+    )
+    _, ma, mp, _ = mlp(scaffold, batch)
+    assert torch.all(mp[:, 1] == 0.0) and torch.all(ma[:, 1] == 0.0)
+    m_sum = torch.zeros((2, n_genes), dtype=torch.float32).index_add_(1, batch.pas_to_gene_idx, ma)
+    assert torch.allclose(ma / m_sum[:, batch.pas_to_gene_idx], mp, atol=1e-6)
+
+
+def test_spearman_tie_handling_and_complete_reliability_eval_support():
+    """Verify tie-aware Spearman returns 0.0 on constant vectors and evaluator excludes partially reliable genes."""
+    from scipy.stats import spearmanr
+
+    assert _spearman_corr(np.array([1.0, 1.0, 1.0, 1.0]), np.array([1.0, 2.0, 3.0, 4.0])) == 0.0
+    assert _spearman_corr(np.array([5.0, 5.0, 5.0]), np.array([5.0, 5.0, 5.0])) == 0.0
+    x_tied = np.array([1.0, 2.0, 2.0, 3.0, 4.0, 4.0])
+    y_tied = np.array([10.0, 20.0, 20.0, 15.0, 30.0, 40.0])
+    ref_rho = float(spearmanr(x_tied, y_tied).statistic)
+    assert abs(_spearman_corr(x_tied, y_tied) - ref_rho) < 1e-12
+
+    # Partial reliability on gene 0 -> excluded from valid_apa_gene; only gene 1 counted
+    scaffold, datasets = build_synthetic_mammary_cohort(n_genes=2, n_train=4, n_val=2, n_test=2, include_tier_b_pal2017=False, seed=31)
+    ds = datasets["test"]
+    part_mask = ds.pas_reliable_mask.clone()
+    part_mask[:, 1] = False  # Gene 0 partially unreliable; Gene 1 completely reliable
+    ds_part = FactorizedMammaryDataset(
+        sample_ids=ds.sample_ids,
+        state_vectors=ds.state_vectors,
+        regulator_dosage=ds.regulator_dosage,
+        pas_counts=ds.pas_counts,
+        pas_reliable_mask=part_mask,
+        gene_counts=ds.gene_counts,
+        gene_log1p_cp10k=ds.gene_log1p_cp10k,
+        gene_eval_mask=ds.gene_eval_mask,
+        gene_abundance_eval_mask=ds.gene_abundance_eval_mask,
+        pas_to_gene_idx=ds.pas_to_gene_idx,
+        pas_relative_pos=ds.pas_relative_pos,
+        pas_rank_pos=ds.pas_rank_pos,
+        pas_site_class=ds.pas_site_class,
+        total_umi_per_sample=ds.total_umi_per_sample,
+        scaffold_graph=scaffold,
+    )
+    zd = ZeroDeltaBaseline().fit(ds_part)
+    p, a, m = zd.predict(ds_part)
+    metrics = evaluate_v02_predictions("zero_delta", ds_part, pas_probs=p, pas_concentrations=a, log1p_mu_gene=m, min_gene_umi=1.0)
+    assert metrics.n_reliable_pas_genes == len(ds_part)  # Only 1 completely reliable gene per sample
+
+
+def test_depth_exposure_scaling_and_synthetic_scaffold_no_leakage():
+    """Verify raw-count exposure scaling and that static scaffold gene.x[:, 0] is masked."""
+    set_reproducible_seed(29)
+    scaffold, datasets = build_synthetic_mammary_cohort(n_genes=4, n_train=6, n_val=2, n_test=2, seed=29)
+    assert torch.all(scaffold["gene"].x[:, 0] == 0.0)
+    assert torch.all(scaffold["gene"].x_missing_mask[:, 0])
+
+    batch = datasets["train"].as_batch([0, 0])
+    batch.total_umi_per_sample = torch.tensor([10_000.0, 100_000.0], dtype=torch.float32)
+
+    model = UTRNNetV02SimplexModel(
+        hidden_channels=32, state_dim=int(batch.state_vectors.shape[1]), dropout=0.0, scaffold_graph=scaffold
+    )
+    model.eval()
+    with torch.no_grad():
+        out = model(
+            scaffold,
+            batch.state_vectors,
+            batch.regulator_dosage,
+            batch.pas_to_gene_idx,
+            batch.pas_relative_pos,
+            batch.pas_rank_pos,
+            batch.pas_site_class,
+            pas_reliable_mask=batch.pas_reliable_mask,
+            total_umi_per_sample=batch.total_umi_per_sample,
+        )
+    assert torch.allclose(out.log1p_mu_cp10k[0], out.log1p_mu_cp10k[1], atol=1e-5)
+    assert torch.allclose(out.mu_gene[1], 10.0 * out.mu_gene[0], rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.skipif(not BUNDLE_DIR.exists(), reason="utrnnet_v02_bundle not present on disk")
+def test_bundle_scaffold_leakage_guards_unresolved_isoforms_and_empty_motifs(monkeypatch):
+    """Verify bundle scaffold fixes: masked gene.x[:,0], gene_holdout leakage guard, unresolved isoforms, motif_heuristic, empty motifs."""
+    scaffold, meta = build_mammary_scaffold_from_bundle(BUNDLE_DIR, max_genes=12, seed=42)
+    assert torch.all(scaffold["gene"].x[:, 0] == 0.0)
+    assert torch.all(scaffold["gene"].x_missing_mask[:, 0])
+    assert torch.all(scaffold["utr_isoform"].is_unresolved_mask)
+    assert torch.all(scaffold["utr_isoform"].ambiguity_code == AMBIGUITY_STATUS_TO_CODE["no_compatible_3utr_model"])
+    assert torch.all(scaffold["utr_isoform"].x[:, 0:2] == 0.0)
+    assert torch.all(scaffold["utr_isoform"].x_missing_mask[:, 0:2])
+    assert torch.all(scaffold["utr_isoform"].x[:, 5] == 1.0)
+    assert torch.all(scaffold["regulatory_region"].x[:, 2] == 0.0)
+    assert torch.all(scaffold["regulatory_region"].x_missing_mask[:, 2])
+    assert scaffold[("regulatory_region", "candidate_binding", "regulator")].evidence_tier_labels[0] == "motif_heuristic"
+    assert torch.all(
+        scaffold[("regulatory_region", "candidate_binding", "regulator")].edge_attr_missing_mask[:, [1, 3]]
+    )
+    assert torch.allclose(
+        scaffold[("regulatory_region", "candidate_binding", "regulator")].edge_attr[:, 2],
+        torch.tensor(EVIDENCE_TIER_FACTORS["motif_heuristic"]),
+    )
+
+    # External scaffold sanitization at load time
+    dirty_scaffold = scaffold.clone()
+    dirty_scaffold["gene"].x[:, 0] = 99.0
+    dirty_scaffold["gene"].x_missing_mask[:, 0] = False
+    ds_clean = FactorizedMammaryDataset.from_bundle(
+        BUNDLE_DIR,
+        resolution="metacell",
+        tier="tier_a",
+        split="train",
+        split_strategy="replicate",
+        scaffold_graph=dirty_scaffold,
+        max_samples=8,
+    )
+    assert torch.all(ds_clean.scaffold_graph["gene"].x[:, 0] == 0.0)
+    assert torch.all(ds_clean.scaffold_graph["gene"].x_missing_mask[:, 0])
+
+    # Overlapping regulator/target abundance guard + gene_holdout regulator dosage zeroing
+    # Include Elavl1 (ENSMUSG00000040028) + a few other genes
+    elavl1_ens = "ENSMUSG00000040028"
+    other_ens = [g for g in meta["gene_ensembl_ids"] if g != elavl1_ens][:4]
+    ds_overlap = FactorizedMammaryDataset.from_bundle(
+        BUNDLE_DIR,
+        resolution="metacell",
+        tier="tier_a",
+        split="train",
+        split_strategy="replicate",
+        gene_ensembl_ids=[elavl1_ens] + other_ens,
+        max_samples=8,
+    )
+    elavl1_local_idx = ds_overlap.metadata["gene_ensembl_ids"].index(elavl1_ens)
+    assert not bool(ds_overlap.gene_abundance_eval_mask[:, elavl1_local_idx].any())
+    assert bool(ds_overlap.gene_eval_mask[:, elavl1_local_idx].all())
+
+    ds_gene_val = FactorizedMammaryDataset.from_bundle(
+        BUNDLE_DIR,
+        resolution="metacell",
+        tier="tier_a",
+        split="val",
+        split_strategy="gene",
+        scaffold_graph=scaffold,
+        max_samples=8,
+    )
+    reg_obs = np.array(ds_gene_val.metadata["reg_observed_mask"], dtype=bool)
+    if not bool(reg_obs.all()):
+        assert torch.all(ds_gene_val.regulator_dosage[:, ~reg_obs] == 0.0)
+
+    # Empty motif matches must preserve (2, 0) empty edge stores instead of fabricating index-0 edges
+    import utrnnet.data.factorized_mammary as fm
+
+    monkeypatch.setattr(fm, "_load_curated_motifs", lambda: {})
+    monkeypatch.setattr(fm, "RBP_PRIOR_REGISTRY", {})
+    empty_scaffold, _ = build_mammary_scaffold_from_bundle(BUNDLE_DIR, max_genes=4, seed=42)
+    assert empty_scaffold[("regulatory_region", "candidate_binding", "regulator")].edge_index.shape == (2, 0)
+    assert empty_scaffold[("regulator", "candidate_regulation", "gene")].edge_index.shape == (2, 0)

@@ -13,6 +13,7 @@ from torch.utils.data import DataLoader, Dataset
 from torch_geometric.data import HeteroData
 
 from utrnnet.contracts.schema import (
+    AMBIGUITY_STATUS_TO_CODE,
     CANONICAL_EDGE_TYPES,
     EDGE_FEATURE_SCHEMAS,
     EVIDENCE_TIER_FACTORS,
@@ -157,6 +158,7 @@ class FactorizedMammaryBatch:
     pas_rank_pos: torch.Tensor
     pas_site_class: torch.Tensor
     total_umi_per_sample: torch.Tensor
+    gene_abundance_eval_mask: torch.Tensor | None = None
     scaffold_graph: HeteroData | None = None
 
     @property
@@ -179,8 +181,57 @@ class FactorizedMammaryBatch:
             pas_rank_pos=self.pas_rank_pos.to(dev),
             pas_site_class=self.pas_site_class.to(dev),
             total_umi_per_sample=self.total_umi_per_sample.to(dev),
+            gene_abundance_eval_mask=(
+                self.gene_abundance_eval_mask.to(dev) if self.gene_abundance_eval_mask is not None else None
+            ),
             scaffold_graph=self.scaffold_graph.to(dev) if self.scaffold_graph is not None else None,
         )
+
+
+def _set_bidirectional_edges(
+    data: HeteroData,
+    src_t: str,
+    rel: str,
+    dst_t: str,
+    src_idx: np.ndarray,
+    dst_idx: np.ndarray,
+    ea: np.ndarray,
+    em: np.ndarray | None,
+    tier_name: str,
+) -> None:
+    """Populate forward and reverse canonical edge stores with explicit missingness masks."""
+    cat = CANONICAL_EDGE_TYPES[(src_t, rel, dst_t)]
+    n_e = len(src_idx)
+    if n_e == 0:
+        ei = torch.zeros((2, 0), dtype=torch.long)
+    else:
+        ei = torch.tensor(np.stack([src_idx, dst_idx], axis=0), dtype=torch.long)
+    ea_t = torch.tensor(ea, dtype=torch.float32)
+    em_t = (
+        torch.tensor(em, dtype=torch.bool)
+        if em is not None
+        else torch.zeros((n_e, len(EDGE_FEATURE_SCHEMAS[cat])), dtype=torch.bool)
+    )
+    tid = torch.full((n_e,), EVIDENCE_TIER_TO_ID[tier_name], dtype=torch.long)
+    is_cand = torch.full((n_e,), cat == "inferred_candidate", dtype=torch.bool)
+    labels = [tier_name] * n_e
+
+    data[(src_t, rel, dst_t)].edge_index = ei
+    data[(src_t, rel, dst_t)].edge_attr = ea_t
+    data[(src_t, rel, dst_t)].edge_attr_missing_mask = em_t
+    data[(src_t, rel, dst_t)].evidence_tier_id = tid
+    data[(src_t, rel, dst_t)].evidence_tier_labels = labels
+    data[(src_t, rel, dst_t)].is_candidate_only = is_cand
+    data[(src_t, rel, dst_t)].edge_category = cat
+
+    rev_rel = f"rev_{rel}"
+    data[(dst_t, rev_rel, src_t)].edge_index = torch.stack([ei[1], ei[0]], dim=0) if n_e > 0 else torch.zeros((2, 0), dtype=torch.long)
+    data[(dst_t, rev_rel, src_t)].edge_attr = ea_t.clone()
+    data[(dst_t, rev_rel, src_t)].edge_attr_missing_mask = em_t.clone()
+    data[(dst_t, rev_rel, src_t)].evidence_tier_id = tid.clone()
+    data[(dst_t, rev_rel, src_t)].evidence_tier_labels = list(labels)
+    data[(dst_t, rev_rel, src_t)].is_candidate_only = is_cand.clone()
+    data[(dst_t, rev_rel, src_t)].edge_category = cat
 
 
 def _compute_rank_pos(pas_to_gene_idx: np.ndarray, pas_relative_pos: np.ndarray) -> np.ndarray:
@@ -274,16 +325,17 @@ def build_mammary_scaffold_from_bundle(
     data["population"].x_missing_mask = torch.zeros((0, len(NODE_FEATURE_SCHEMAS["population"])), dtype=torch.bool)
     data["population"].node_ids = []
 
-    # 2. Gene nodes
+    # 2. Gene nodes (mask bundle-wide total_starsolo_umi to prevent held-out expression leakage)
     n_genes = len(sel_genes)
     gene_x = np.zeros((n_genes, len(NODE_FEATURE_SCHEMAS["gene"])), dtype=np.float32)
-    gene_x[:, 0] = np.log1p(sel_genes["total_starsolo_umi"].to_numpy(dtype=np.float32))
+    gene_x[:, 0] = 0.0
     gene_x[:, 1] = sel_genes["pas_count"].to_numpy(dtype=np.float32)
     gene_x[:, 2] = sel_genes["pas_count"].to_numpy(dtype=np.float32)
     gene_x[:, 3] = 0.5
     gene_x[:, 4] = 0.0
     gene_x[:, 5] = 0.0
     gene_miss = np.zeros_like(gene_x, dtype=bool)
+    gene_miss[:, 0] = True
     gene_miss[:, 3:6] = True  # APA targets are dynamic per sample, masked on static scaffold
     data["gene"].x = torch.from_numpy(gene_x)
     data["gene"].x_missing_mask = torch.from_numpy(gene_miss)
@@ -319,31 +371,37 @@ def build_mammary_scaffold_from_bundle(
     data["pas"].pas_rank_pos = torch.from_numpy(rank_pos)
     data["pas"].is_plus_strand = torch.from_numpy((sel_pas["strand"].astype(str) == "+").to_numpy(dtype=bool).copy())
 
-    # UTR isoforms (1 per PAS)
+    # UTR isoforms (compact unresolved 1:1 PAS placeholders until Phase-2 transcript spans are attached)
     iso_x = np.zeros((n_pas, len(NODE_FEATURE_SCHEMAS["utr_isoform"])), dtype=np.float32)
-    iso_x[:, 0] = np.log1p(200.0 + 1800.0 * rel_pos)
-    iso_x[:, 1] = 1.0
+    iso_x[:, 0] = 0.0
+    iso_x[:, 1] = 0.0
     iso_x[:, 2] = 0.0
-    iso_x[:, 3] = 1.0
+    iso_x[:, 3] = 0.0
+    iso_x[:, 4] = 0.0
+    iso_x[:, 5] = 1.0  # is_unresolved_model
+    iso_x[:, 6] = 0.0
     iso_miss = np.zeros_like(iso_x, dtype=bool)
-    iso_miss[:, 2] = True
+    iso_miss[:, 0:3] = True
     data["utr_isoform"].x = torch.from_numpy(iso_x)
     data["utr_isoform"].x_missing_mask = torch.from_numpy(iso_miss)
     data["utr_isoform"].node_ids = [f"iso::{pid}" for pid in data["pas"].node_ids]
-    data["utr_isoform"].ambiguity_code = torch.zeros(n_pas, dtype=torch.long)
-    data["utr_isoform"].is_unresolved_mask = torch.zeros(n_pas, dtype=torch.bool)
+    data["utr_isoform"].ambiguity_code = torch.full(
+        (n_pas,), AMBIGUITY_STATUS_TO_CODE["no_compatible_3utr_model"], dtype=torch.long
+    )
+    data["utr_isoform"].is_unresolved_mask = torch.ones(n_pas, dtype=torch.bool)
     data["utr_isoform"].span_code = torch.full((n_pas,), SPAN_STATUS_TO_CODE["within_span_limit"], dtype=torch.long)
 
-    # Regulatory regions (1 per PAS: aUTR for distal/extended, ipa_flank for intronic_ipa, cUTR for proximal)
+    # Regulatory regions (accessibility unobserved unless ATAC/accessibility is supplied)
     rr_x = np.zeros((n_pas, len(NODE_FEATURE_SCHEMAS["regulatory_region"])), dtype=np.float32)
     is_autr = ((site_classes == 0) & (rel_pos >= 0.45)) | (site_classes == 2)
     rr_x[:, 0] = rel_pos
     rr_x[:, 1] = 400.0
-    rr_x[:, 2] = 0.85
+    rr_x[:, 2] = 0.0
     rr_x[:, 3] = 0.5
     rr_x[:, 4] = is_autr.astype(np.float32)
-    rr_x[:, 5] = 0.75
+    rr_x[:, 5] = EVIDENCE_TIER_FACTORS["motif_heuristic"]
     rr_miss = np.zeros_like(rr_x, dtype=bool)
+    rr_miss[:, 2] = True
     rr_miss[:, 3] = True
     data["regulatory_region"].x = torch.from_numpy(rr_x)
     data["regulatory_region"].x_missing_mask = torch.from_numpy(rr_miss)
@@ -389,57 +447,24 @@ def build_mammary_scaffold_from_bundle(
     data["cpa_factor"].intrinsic_vector = torch.from_numpy(cpa_iv)
 
     # 5. Structural & annotation edges
-    def _set_bi_edges(
-        src_t: str,
-        rel: str,
-        dst_t: str,
-        src_idx: np.ndarray,
-        dst_idx: np.ndarray,
-        ea: np.ndarray,
-        tier_name: str,
-    ) -> None:
-        cat = CANONICAL_EDGE_TYPES[(src_t, rel, dst_t)]
-        n_e = len(src_idx)
-        ei = torch.tensor(np.stack([src_idx, dst_idx], axis=0), dtype=torch.long)
-        ea_t = torch.tensor(ea, dtype=torch.float32)
-        em_t = torch.zeros((n_e, len(EDGE_FEATURE_SCHEMAS[cat])), dtype=torch.bool)
-        tid = torch.full((n_e,), EVIDENCE_TIER_TO_ID[tier_name], dtype=torch.long)
-        is_cand = torch.full((n_e,), cat == "inferred_candidate", dtype=torch.bool)
-        labels = [tier_name] * n_e
-
-        data[(src_t, rel, dst_t)].edge_index = ei
-        data[(src_t, rel, dst_t)].edge_attr = ea_t
-        data[(src_t, rel, dst_t)].edge_attr_missing_mask = em_t
-        data[(src_t, rel, dst_t)].evidence_tier_id = tid
-        data[(src_t, rel, dst_t)].evidence_tier_labels = labels
-        data[(src_t, rel, dst_t)].is_candidate_only = is_cand
-        data[(src_t, rel, dst_t)].edge_category = cat
-
-        rev_rel = f"rev_{rel}"
-        data[(dst_t, rev_rel, src_t)].edge_index = torch.stack([ei[1], ei[0]], dim=0)
-        data[(dst_t, rev_rel, src_t)].edge_attr = ea_t.clone()
-        data[(dst_t, rev_rel, src_t)].edge_attr_missing_mask = em_t.clone()
-        data[(dst_t, rev_rel, src_t)].evidence_tier_id = tid.clone()
-        data[(dst_t, rev_rel, src_t)].evidence_tier_labels = list(labels)
-        data[(dst_t, rev_rel, src_t)].is_candidate_only = is_cand.clone()
-        data[(dst_t, rev_rel, src_t)].edge_category = cat
-
     pas_arange = np.arange(n_pas, dtype=np.int64)
     struct_ea = np.column_stack(
         [np.ones(n_pas, dtype=np.float32), np.full(n_pas, EVIDENCE_TIER_FACTORS["sequence_or_import"], dtype=np.float32)]
     )
-    _set_bi_edges("gene", "has_pas", "pas", pas_to_gene, pas_arange, struct_ea, "sequence_or_import")
-    _set_bi_edges("utr_isoform", "contains_site", "regulatory_region", pas_arange, pas_arange, struct_ea, "sequence_or_import")
+    _set_bidirectional_edges(data, "gene", "has_pas", "pas", pas_to_gene, pas_arange, struct_ea, None, "sequence_or_import")
+    _set_bidirectional_edges(data, "utr_isoform", "contains_site", "regulatory_region", pas_arange, pas_arange, struct_ea, None, "sequence_or_import")
 
     ann_ea = np.column_stack(
         [
+            np.zeros(n_pas, dtype=np.float32),
+            np.zeros(n_pas, dtype=np.float32),
             np.ones(n_pas, dtype=np.float32),
-            np.zeros(n_pas, dtype=np.float32),
-            np.zeros(n_pas, dtype=np.float32),
             np.full(n_pas, EVIDENCE_TIER_FACTORS["annotation_model"], dtype=np.float32),
         ]
     )
-    _set_bi_edges("pas", "defines_isoform", "utr_isoform", pas_arange, pas_arange, ann_ea, "annotation_model")
+    ann_em = np.zeros((n_pas, len(EDGE_FEATURE_SCHEMAS["annotation_derived"])), dtype=bool)
+    ann_em[:, 0] = True  # model_weight is unobserved for unresolved placeholder isoforms
+    _set_bidirectional_edges(data, "pas", "defines_isoform", "utr_isoform", pas_arange, pas_arange, ann_ea, ann_em, "annotation_model")
 
     # 6. Sequence-grounded candidate_binding edges (regulatory_region <-> regulator)
     seqs = sel_pas["rep_seq_400bp"].astype(str).str.upper().tolist()
@@ -454,8 +479,7 @@ def build_mammary_scaffold_from_bundle(
         if not pats and hs in RBP_PRIOR_REGISTRY:
             pats = [m.upper().replace("U", "T") for m in RBP_PRIOR_REGISTRY[hs].consensus_motifs]
         if not pats:
-            # fallback general motif for unannotated RBP classes so no regulator is disconnected
-            pats = ["AATAAA"] if "poly" in str(row["regulator_class"]).lower() else ["TTTTT"]
+            continue
         for p_idx, seq in enumerate(seqs):
             if any(_seq_has_dna_motif(seq, pat) for pat in pats):
                 rr_src.append(p_idx)
@@ -464,57 +488,56 @@ def build_mammary_scaffold_from_bundle(
                 bind_priors.append(prior_val)
                 gene_reg_pairs.add((int(r_idx), int(pas_to_gene[p_idx])))
 
-    if not rr_src and n_pas > 0 and n_rbp > 0:
-        rr_src = [0]
-        reg_dst = [0]
-        bind_priors = [0.5]
-        gene_reg_pairs.add((0, int(pas_to_gene[0])))
-
     n_bind = len(rr_src)
     bind_ea = np.zeros((n_bind, len(EDGE_FEATURE_SCHEMAS["inferred_candidate"])), dtype=np.float32)
-    bind_ea[:, 0] = np.asarray(bind_priors, dtype=np.float32)
-    bind_ea[:, 1] = 0.85
-    bind_ea[:, 2] = EVIDENCE_TIER_FACTORS["experimental_other_context"]
-    bind_ea[:, 3] = 0.0
-    bind_ea[:, 4] = 1.0
-    _set_bi_edges(
+    bind_em = np.zeros((n_bind, len(EDGE_FEATURE_SCHEMAS["inferred_candidate"])), dtype=bool)
+    if n_bind > 0:
+        bind_ea[:, 0] = np.asarray(bind_priors, dtype=np.float32)
+        bind_ea[:, 2] = EVIDENCE_TIER_FACTORS["motif_heuristic"]
+        bind_em[:, 1] = True  # accessibility unobserved
+        bind_em[:, 3] = True  # interaction_score unobserved
+    _set_bidirectional_edges(
+        data,
         "regulatory_region",
         "candidate_binding",
         "regulator",
         np.asarray(rr_src, dtype=np.int64),
         np.asarray(reg_dst, dtype=np.int64),
         bind_ea,
-        "experimental_other_context",
+        bind_em,
+        "motif_heuristic",
     )
 
-    # regulator <-> gene candidate_regulation edges
+    # regulator <-> gene candidate_regulation edges (preserve empty store if no motifs match)
     if gene_reg_pairs:
         gr_list = sorted(gene_reg_pairs)
         rg_src = np.asarray([x[0] for x in gr_list], dtype=np.int64)
         rg_dst = np.asarray([x[1] for x in gr_list], dtype=np.int64)
     else:
-        rg_src = np.array([0], dtype=np.int64)
-        rg_dst = np.array([0], dtype=np.int64)
+        rg_src = np.zeros((0,), dtype=np.int64)
+        rg_dst = np.zeros((0,), dtype=np.int64)
     n_rg = len(rg_src)
     rg_ea = np.zeros((n_rg, len(EDGE_FEATURE_SCHEMAS["inferred_candidate"])), dtype=np.float32)
-    rg_ea[:, 0] = 0.70
-    rg_ea[:, 1] = 0.85
-    rg_ea[:, 2] = EVIDENCE_TIER_FACTORS["experimental_other_context"]
-    rg_ea[:, 3] = 0.0
-    rg_ea[:, 4] = 1.0
-    _set_bi_edges("regulator", "candidate_regulation", "gene", rg_src, rg_dst, rg_ea, "experimental_other_context")
+    rg_em = np.zeros((n_rg, len(EDGE_FEATURE_SCHEMAS["inferred_candidate"])), dtype=bool)
+    if n_rg > 0:
+        rg_ea[:, 0] = 0.70
+        rg_ea[:, 2] = EVIDENCE_TIER_FACTORS["motif_heuristic"]
+        rg_em[:, 1] = True
+        rg_em[:, 3] = True
+    _set_bidirectional_edges(data, "regulator", "candidate_regulation", "gene", rg_src, rg_dst, rg_ea, rg_em, "motif_heuristic")
 
     # cpa_factor <-> gene modulates_apa edges (core CPA factors act across multi-PAS genes)
     cpa_src = np.repeat(np.arange(n_cpa, dtype=np.int64), n_genes)
     cpa_dst = np.tile(np.arange(n_genes, dtype=np.int64), n_cpa)
     n_cg = len(cpa_src)
     cg_ea = np.zeros((n_cg, len(EDGE_FEATURE_SCHEMAS["inferred_candidate"])), dtype=np.float32)
-    cg_ea[:, 0] = 0.75
-    cg_ea[:, 1] = 0.90
-    cg_ea[:, 2] = EVIDENCE_TIER_FACTORS["curated_literature_and_correlation"]
-    cg_ea[:, 3] = 0.0
-    cg_ea[:, 4] = 1.0
-    _set_bi_edges("cpa_factor", "modulates_apa", "gene", cpa_src, cpa_dst, cg_ea, "curated_literature_and_correlation")
+    cg_em = np.zeros((n_cg, len(EDGE_FEATURE_SCHEMAS["inferred_candidate"])), dtype=bool)
+    if n_cg > 0:
+        cg_ea[:, 0] = 0.75
+        cg_ea[:, 2] = EVIDENCE_TIER_FACTORS["curated_literature_and_correlation"]
+        cg_em[:, 1] = True
+        cg_em[:, 3] = True
+    _set_bidirectional_edges(data, "cpa_factor", "modulates_apa", "gene", cpa_src, cpa_dst, cg_ea, cg_em, "curated_literature_and_correlation")
 
     validate_cell_regulatory_state(data, raise_on_error=True)
 
@@ -553,6 +576,7 @@ class FactorizedMammaryDataset(Dataset):
         pas_rank_pos: torch.Tensor,
         pas_site_class: torch.Tensor,
         total_umi_per_sample: torch.Tensor,
+        gene_abundance_eval_mask: torch.Tensor | None = None,
         scaffold_graph: HeteroData | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
@@ -564,6 +588,11 @@ class FactorizedMammaryDataset(Dataset):
         self.gene_counts = gene_counts.to(torch.float32)
         self.gene_log1p_cp10k = gene_log1p_cp10k.to(torch.float32)
         self.gene_eval_mask = gene_eval_mask.to(torch.bool)
+        self.gene_abundance_eval_mask = (
+            gene_abundance_eval_mask.to(torch.bool)
+            if gene_abundance_eval_mask is not None
+            else self.gene_eval_mask.clone()
+        )
         self.pas_to_gene_idx = pas_to_gene_idx.to(torch.long)
         self.pas_relative_pos = pas_relative_pos.to(torch.float32)
         self.pas_rank_pos = pas_rank_pos.to(torch.float32)
@@ -589,6 +618,7 @@ class FactorizedMammaryDataset(Dataset):
             "gene_counts": self.gene_counts[idx],
             "gene_log1p_cp10k": self.gene_log1p_cp10k[idx],
             "gene_eval_mask": self.gene_eval_mask[idx],
+            "gene_abundance_eval_mask": self.gene_abundance_eval_mask[idx],
             "total_umi": self.total_umi_per_sample[idx],
         }
 
@@ -609,6 +639,7 @@ class FactorizedMammaryDataset(Dataset):
             gene_counts=self.gene_counts[idx_t],
             gene_log1p_cp10k=self.gene_log1p_cp10k[idx_t],
             gene_eval_mask=self.gene_eval_mask[idx_t],
+            gene_abundance_eval_mask=self.gene_abundance_eval_mask[idx_t],
             pas_to_gene_idx=self.pas_to_gene_idx,
             pas_relative_pos=self.pas_relative_pos,
             pas_rank_pos=self.pas_rank_pos,
@@ -642,6 +673,9 @@ class FactorizedMammaryDataset(Dataset):
         if scaffold_graph is None and scaffold_path is not None:
             scaffold_graph = _safe_torch_load_graph(scaffold_path)
 
+        genes_df = pd.read_parquet(bdir / "catalogs" / "genes_catalog_mm10.parquet")
+        gene_id_to_split = dict(zip(genes_df["ensembl_id_mouse"].astype(str), genes_df["gene_holdout_split"].astype(str)))
+
         if scaffold_graph is None:
             scaffold_graph, scaffold_meta = build_mammary_scaffold_from_bundle(
                 bdir,
@@ -659,13 +693,19 @@ class FactorizedMammaryDataset(Dataset):
             pas_site_class = scaffold_meta["pas_site_class"]
             reg_ensembl_ids = scaffold_meta["regulator_ensembl_ids"]
         else:
+            # Sanitize static gene expression feature on externally loaded scaffolds to prevent target leakage
+            scaffold_graph = scaffold_graph.clone()
+            if "gene" in scaffold_graph.node_types and scaffold_graph["gene"].x.shape[0] > 0:
+                scaffold_graph["gene"].x = scaffold_graph["gene"].x.clone()
+                scaffold_graph["gene"].x[:, 0] = 0.0
+                scaffold_graph["gene"].x_missing_mask = scaffold_graph["gene"].x_missing_mask.clone()
+                scaffold_graph["gene"].x_missing_mask[:, 0] = True
+
             pas_df = pd.read_parquet(bdir / "catalogs" / "pas_catalog_22lib_consensus.parquet")
-            genes_df = pd.read_parquet(bdir / "catalogs" / "genes_catalog_mm10.parquet")
             pas_id_to_idx = dict(zip(pas_df["pas_id"].astype(str), pas_df["pas_idx"].astype(int)))
             pas_id_to_rel = dict(zip(pas_df["pas_id"].astype(str), pas_df["relative_coord_norm"].astype(float)))
             pas_id_to_rc = dict(zip(pas_df["pas_id"].astype(str), pas_df["region_class"].astype(str)))
             pas_id_to_gene = dict(zip(pas_df["pas_id"].astype(str), pas_df["ensembl_id_mouse"].astype(str)))
-            gene_id_to_split = dict(zip(genes_df["ensembl_id_mouse"].astype(str), genes_df["gene_holdout_split"].astype(str)))
 
             gene_ids = [str(g) for g in scaffold_graph["gene"].node_ids]
             gene_to_local = {g: i for i, g in enumerate(gene_ids)}
@@ -770,6 +810,16 @@ class FactorizedMammaryDataset(Dataset):
             reg_raw = gene_csr[row_indices, :][:, reg_bundle_cols[valid_reg_pos]].toarray().astype(np.float32)
             reg_dosage[:, valid_reg_pos] = np.log1p(reg_raw / total_umi[:, None] * 1e4).astype(np.float32)
 
+        # Zero held-out regulator dosages under gene-holdout split, and guard overlapping regulator/target genes
+        reg_observed_mask = valid_reg_pos.copy()
+        if split_strategy == "gene":
+            reg_in_train = np.array([gene_id_to_split.get(r, "train") == "train" for r in reg_ensembl_ids], dtype=bool)
+            reg_dosage[:, ~reg_in_train] = 0.0
+            reg_observed_mask = reg_observed_mask & reg_in_train
+
+        active_reg_set = {r for r, obs in zip(reg_ensembl_ids, reg_observed_mask) if obs}
+        overlapping_reg_gene_mask = np.array([g in active_reg_set for g in gene_ids], dtype=bool)
+
         if resolution == "metacell":
             pas_reliable = pas_mask_csr[row_indices, :][:, pas_bundle_idx].toarray().astype(bool)
         else:
@@ -783,6 +833,7 @@ class FactorizedMammaryDataset(Dataset):
         else:
             g_mask_1d = np.ones(len(gene_ids), dtype=bool)
         gene_eval_mask = np.broadcast_to(g_mask_1d[None, :], (n_samples, len(gene_ids))).copy()
+        gene_abundance_eval_mask = gene_eval_mask & (~overlapping_reg_gene_mask[None, :])
 
         return cls(
             sample_ids=sample_ids,
@@ -793,6 +844,7 @@ class FactorizedMammaryDataset(Dataset):
             gene_counts=torch.from_numpy(gene_sub),
             gene_log1p_cp10k=torch.from_numpy(gene_log1p_cp10k),
             gene_eval_mask=torch.from_numpy(gene_eval_mask),
+            gene_abundance_eval_mask=torch.from_numpy(gene_abundance_eval_mask),
             pas_to_gene_idx=torch.from_numpy(pas_to_gene_idx),
             pas_relative_pos=torch.from_numpy(pas_relative_pos),
             pas_rank_pos=torch.from_numpy(pas_rank_pos),
@@ -808,6 +860,8 @@ class FactorizedMammaryDataset(Dataset):
                 "gene_ensembl_ids": gene_ids,
                 "pas_ids": [str(p) for p in scaffold_graph["pas"].node_ids],
                 "regulator_ensembl_ids": reg_ensembl_ids,
+                "overlapping_reg_gene_mask": overlapping_reg_gene_mask.tolist(),
+                "reg_observed_mask": reg_observed_mask.tolist(),
             },
         )
 
@@ -833,6 +887,7 @@ def create_factorized_mammary_loader(
             gene_counts=torch.stack([it["gene_counts"] for it in items], dim=0),
             gene_log1p_cp10k=torch.stack([it["gene_log1p_cp10k"] for it in items], dim=0),
             gene_eval_mask=torch.stack([it["gene_eval_mask"] for it in items], dim=0),
+            gene_abundance_eval_mask=torch.stack([it["gene_abundance_eval_mask"] for it in items], dim=0),
             pas_to_gene_idx=dataset.pas_to_gene_idx,
             pas_relative_pos=dataset.pas_relative_pos,
             pas_rank_pos=dataset.pas_rank_pos,
@@ -908,10 +963,11 @@ def build_synthetic_mammary_cohort(
             pas_is_plus.append(st == "+")
 
     gene_x = np.zeros((n_genes, len(NODE_FEATURE_SCHEMAS["gene"])), dtype=np.float32)
-    gene_x[:, 0] = 2.0 + 0.30 * np.arange(n_genes, dtype=np.float32)
+    gene_x[:, 0] = 0.0
     gene_x[:, 1] = float(n_pas_per_gene)
     gene_x[:, 2] = float(n_pas_per_gene)
     gene_miss = np.zeros_like(gene_x, dtype=bool)
+    gene_miss[:, 0] = True
     gene_miss[:, 3:6] = True
     data["gene"].x = torch.from_numpy(gene_x)
     data["gene"].x_missing_mask = torch.from_numpy(gene_miss)
@@ -984,38 +1040,12 @@ def build_synthetic_mammary_cohort(
     data["cpa_factor"].human_symbols = [hs for _, hs, _ in cpa_specs]
     data["cpa_factor"].intrinsic_vector = torch.from_numpy(cpa_iv)
 
-    def _set_bi(src_t: str, rel: str, dst_t: str, s_idx: np.ndarray, d_idx: np.ndarray, ea: np.ndarray, tier_n: str):
-        cat = CANONICAL_EDGE_TYPES[(src_t, rel, dst_t)]
-        n_e = len(s_idx)
-        ei = torch.tensor(np.stack([s_idx, d_idx], axis=0), dtype=torch.long)
-        ea_t = torch.tensor(ea, dtype=torch.float32)
-        em_t = torch.zeros((n_e, len(EDGE_FEATURE_SCHEMAS[cat])), dtype=torch.bool)
-        tid = torch.full((n_e,), EVIDENCE_TIER_TO_ID[tier_n], dtype=torch.long)
-        is_cand = torch.full((n_e,), cat == "inferred_candidate", dtype=torch.bool)
-        lbls = [tier_n] * n_e
-        data[(src_t, rel, dst_t)].edge_index = ei
-        data[(src_t, rel, dst_t)].edge_attr = ea_t
-        data[(src_t, rel, dst_t)].edge_attr_missing_mask = em_t
-        data[(src_t, rel, dst_t)].evidence_tier_id = tid
-        data[(src_t, rel, dst_t)].evidence_tier_labels = lbls
-        data[(src_t, rel, dst_t)].is_candidate_only = is_cand
-        data[(src_t, rel, dst_t)].edge_category = cat
-
-        rev_rel = f"rev_{rel}"
-        data[(dst_t, rev_rel, src_t)].edge_index = torch.stack([ei[1], ei[0]], dim=0)
-        data[(dst_t, rev_rel, src_t)].edge_attr = ea_t.clone()
-        data[(dst_t, rev_rel, src_t)].edge_attr_missing_mask = em_t.clone()
-        data[(dst_t, rev_rel, src_t)].evidence_tier_id = tid.clone()
-        data[(dst_t, rev_rel, src_t)].evidence_tier_labels = list(lbls)
-        data[(dst_t, rev_rel, src_t)].is_candidate_only = is_cand.clone()
-        data[(dst_t, rev_rel, src_t)].edge_category = cat
-
     pas_ar = np.arange(n_pas, dtype=np.int64)
     st_ea = np.column_stack([np.ones(n_pas, dtype=np.float32), np.ones(n_pas, dtype=np.float32)])
-    _set_bi("gene", "has_pas", "pas", pas_to_gene, pas_ar, st_ea, "sequence_or_import")
-    _set_bi("utr_isoform", "contains_site", "regulatory_region", pas_ar, pas_ar, st_ea, "sequence_or_import")
+    _set_bidirectional_edges(data, "gene", "has_pas", "pas", pas_to_gene, pas_ar, st_ea, None, "sequence_or_import")
+    _set_bidirectional_edges(data, "utr_isoform", "contains_site", "regulatory_region", pas_ar, pas_ar, st_ea, None, "sequence_or_import")
     an_ea = np.column_stack([np.ones(n_pas), np.zeros(n_pas), np.zeros(n_pas), np.ones(n_pas)]).astype(np.float32)
-    _set_bi("pas", "defines_isoform", "utr_isoform", pas_ar, pas_ar, an_ea, "annotation_model")
+    _set_bidirectional_edges(data, "pas", "defines_isoform", "utr_isoform", pas_ar, pas_ar, an_ea, None, "annotation_model")
 
     # Biophysical cis edges: AUBPs bind distal aUTR; U1/U2AF bind intronic IPA flanks
     rr_b, reg_b, prior_b = [], [], []
@@ -1042,27 +1072,34 @@ def build_synthetic_mammary_cohort(
 
     cb_ea = np.zeros((len(rr_b), len(EDGE_FEATURE_SCHEMAS["inferred_candidate"])), dtype=np.float32)
     cb_ea[:, 0] = np.asarray(prior_b, dtype=np.float32)
-    cb_ea[:, 1] = 0.9
-    cb_ea[:, 2] = 0.9
-    cb_ea[:, 4] = 1.0
-    _set_bi("regulatory_region", "candidate_binding", "regulator", np.asarray(rr_b), np.asarray(reg_b), cb_ea, "experimental_matching_context")
+    cb_ea[:, 2] = EVIDENCE_TIER_FACTORS["experimental_matching_context"]
+    cb_em = np.zeros_like(cb_ea, dtype=bool)
+    cb_em[:, 1] = True
+    cb_em[:, 3] = True
+    _set_bidirectional_edges(
+        data, "regulatory_region", "candidate_binding", "regulator", np.asarray(rr_b), np.asarray(reg_b), cb_ea, cb_em, "experimental_matching_context"
+    )
 
     rg_u = sorted(set(rg_pairs))
     rg_ea = np.zeros((len(rg_u), len(EDGE_FEATURE_SCHEMAS["inferred_candidate"])), dtype=np.float32)
     rg_ea[:, 0] = 0.8
-    rg_ea[:, 1] = 0.9
-    rg_ea[:, 2] = 0.9
-    rg_ea[:, 4] = 1.0
-    _set_bi("regulator", "candidate_regulation", "gene", np.asarray([x[0] for x in rg_u]), np.asarray([x[1] for x in rg_u]), rg_ea, "experimental_matching_context")
+    rg_ea[:, 2] = EVIDENCE_TIER_FACTORS["experimental_matching_context"]
+    rg_em = np.zeros_like(rg_ea, dtype=bool)
+    rg_em[:, 1] = True
+    rg_em[:, 3] = True
+    _set_bidirectional_edges(
+        data, "regulator", "candidate_regulation", "gene", np.asarray([x[0] for x in rg_u]), np.asarray([x[1] for x in rg_u]), rg_ea, rg_em, "experimental_matching_context"
+    )
 
     cpa_s = np.repeat(np.arange(len(cpa_specs), dtype=np.int64), n_genes)
     cpa_d = np.tile(np.arange(n_genes, dtype=np.int64), len(cpa_specs))
     cg_ea = np.zeros((len(cpa_s), len(EDGE_FEATURE_SCHEMAS["inferred_candidate"])), dtype=np.float32)
     cg_ea[:, 0] = 0.85
-    cg_ea[:, 1] = 0.9
-    cg_ea[:, 2] = 0.85
-    cg_ea[:, 4] = 1.0
-    _set_bi("cpa_factor", "modulates_apa", "gene", cpa_s, cpa_d, cg_ea, "experimental_other_context")
+    cg_ea[:, 2] = EVIDENCE_TIER_FACTORS["experimental_other_context"]
+    cg_em = np.zeros_like(cg_ea, dtype=bool)
+    cg_em[:, 1] = True
+    cg_em[:, 3] = True
+    _set_bidirectional_edges(data, "cpa_factor", "modulates_apa", "gene", cpa_s, cpa_d, cg_ea, cg_em, "experimental_other_context")
 
     validate_cell_regulatory_state(data, raise_on_error=True)
 
@@ -1114,7 +1151,7 @@ def build_synthetic_mammary_cohort(
                 pas_counts[c, g * 3 : g * 3 + 3] = counts_g
 
                 # UTR-coupled abundance: differentiation drive + Zfp36-mediated distal ARE decay + IPA penalty
-                tx_drive = 2.0 + 1.4 * pt[c] + 0.6 * state_vec[c, 5] + 0.30 * g
+                tx_drive = 2.0 + 1.4 * pt[c] + 0.6 * state_vec[c, 5] + (0.45 if gene_has_are[g] else 0.0)
                 are_decay = (-1.1 * r[c, 0] + 0.6 * r[c, 1]) * probs_g[2] if gene_has_are[g] else 0.15 * r[c, 1] * probs_g[0]
                 ipa_pen = -0.85 * probs_g[1]
                 log_mu = np.clip(tx_drive + are_decay + ipa_pen + rng.normal(0.0, 0.08), 0.2, 7.0)

@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 import math
 from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as torch_checkpoint
 from torch_geometric.data import HeteroData
 from torch_geometric.utils import softmax as pyg_softmax
 
@@ -32,6 +34,7 @@ class UTRNNetV02Output:
     pas_concentrations: torch.Tensor
     pas_probs: torch.Tensor
     log1p_mu_gene: torch.Tensor
+    log1p_mu_cp10k: torch.Tensor
     mu_gene: torch.Tensor
     mu_isoform: torch.Tensor
     log1p_mu_isoform: torch.Tensor
@@ -40,6 +43,60 @@ class UTRNNetV02Output:
     psi_aubp_pas: torch.Tensor
     psi_ipa_pas: torch.Tensor
     apa_metrics: dict[str, torch.Tensor]
+
+
+def compute_active_pas_mask(
+    pas_reliable_mask: torch.Tensor | None,
+    pas_to_gene_idx: torch.Tensor,
+    n_genes: int,
+    *,
+    bsz: int,
+    n_pas: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Return `[B, N_pas]` active mask excluding unreliable sites only when a gene has >= 1 reliable site."""
+    if pas_reliable_mask is None:
+        return torch.ones((bsz, n_pas), dtype=torch.bool, device=device)
+    rel = pas_reliable_mask.to(device=device, dtype=torch.bool)
+    idx_g = pas_to_gene_idx.to(device=device, dtype=torch.long)
+    n_rel_g = torch.zeros((bsz, n_genes), device=device, dtype=torch.float32)
+    n_rel_g.index_add_(1, idx_g, rel.to(torch.float32))
+    gene_has_rel = (n_rel_g > 0.0)[:, idx_g]
+    return torch.where(gene_has_rel, rel, torch.ones_like(rel))
+
+
+def compute_masked_simplex_with_concentration(
+    logits: torch.Tensor,
+    total_conc: torch.Tensor,
+    pas_to_gene_idx: torch.Tensor,
+    pas_reliable_mask: torch.Tensor | None,
+    *,
+    min_concentration: float = 0.05,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Normalize per-gene simplex and Dirichlet concentrations with exact `E[Dir(alpha)] == pas_probs`."""
+    bsz, n_pas = logits.shape
+    n_genes = total_conc.shape[1]
+    dev = logits.device
+    dt = logits.dtype
+    idx_g = pas_to_gene_idx.to(device=dev, dtype=torch.long)
+
+    active_mask = compute_active_pas_mask(
+        pas_reliable_mask, idx_g, n_genes, bsz=bsz, n_pas=n_pas, device=dev
+    )
+    logits_masked = logits.masked_fill(~active_mask, -1e9)
+    probs_raw = pyg_softmax(logits_masked.transpose(0, 1), idx_g, num_nodes=n_genes, dim=0).transpose(0, 1)
+    probs_raw = torch.where(active_mask, probs_raw, torch.zeros_like(probs_raw))
+
+    alpha_raw = total_conc[:, idx_g] * probs_raw + min_concentration
+    alpha = torch.where(active_mask, alpha_raw, torch.zeros_like(alpha_raw))
+    alpha_gene_sum = torch.zeros((bsz, n_genes), device=dev, dtype=dt)
+    alpha_gene_sum.index_add_(1, idx_g, alpha)
+    pas_probs = torch.where(
+        active_mask,
+        alpha / alpha_gene_sum[:, idx_g].clamp(min=1e-12),
+        torch.zeros_like(alpha),
+    )
+    return alpha, pas_probs
 
 
 def derive_apa_metrics_from_simplex_torch(
@@ -326,6 +383,7 @@ class _FactorizedEdgeAttnLayer(nn.Module):
         dropout: float = 0.1,
         allowed_edge_categories: tuple[str, ...] = EDGE_CATEGORIES,
         extra_edge_schemas: dict[tuple[str, str, str], int] | None = None,
+        edge_chunk_size: int = 16384,
     ) -> None:
         super().__init__()
         if hidden_channels % heads != 0:
@@ -334,6 +392,7 @@ class _FactorizedEdgeAttnLayer(nn.Module):
         self.heads = int(heads)
         self.head_dim = self.hidden_channels // self.heads
         self.allowed_edge_categories = set(allowed_edge_categories)
+        self.edge_chunk_size = max(1, int(edge_chunk_size))
 
         self.evidence_emb = nn.Embedding(len(EVIDENCE_TIER_TO_ID) + 2, self.hidden_channels)
 
@@ -379,6 +438,46 @@ class _FactorizedEdgeAttnLayer(nn.Module):
         self.act = nn.GELU()
         self.drop = nn.Dropout(dropout)
 
+    def _edge_emb_slice(
+        self,
+        estore: Any,
+        ekey: str,
+        start: int,
+        end: int,
+    ) -> torch.Tensor:
+        ea = estore.edge_attr[start:end]
+        em = estore.edge_attr_missing_mask[start:end]
+        obs_e = (~em).to(ea.dtype)
+        ea_clean = ea * obs_e
+        if hasattr(estore, "evidence_tier_id") and estore.evidence_tier_id is not None:
+            ev_ids = estore.evidence_tier_id[start:end].clamp(min=0, max=len(EVIDENCE_TIER_TO_ID) + 1)
+            ev_vec = self.evidence_emb(ev_ids)
+        else:
+            ev_vec = torch.zeros((end - start, self.hidden_channels), dtype=ea.dtype, device=ea.device)
+        return self.edge_proj[ekey](torch.cat([ea_clean, obs_e, ev_vec], dim=-1))
+
+    def _chunk_weighted_msg(
+        self,
+        q_d: torch.Tensor,
+        k_s: torch.Tensor,
+        v_s: torch.Tensor,
+        edge_emb_c: torch.Tensor,
+        src_c: torch.Tensor,
+        dst_c: torch.Tensor,
+        max_logit_dst: torch.Tensor,
+        sum_exp_dst: torch.Tensor,
+        ekey: str,
+        scale: float,
+    ) -> torch.Tensor:
+        c_len = src_c.shape[0]
+        bsz = q_d.shape[1]
+        ke_ge = self.e_gate_proj[ekey](edge_emb_c).view(c_len, 1, self.heads, self.head_dim * 2)
+        k_e, g_e = ke_ge.chunk(2, dim=-1)
+        logits_c = ((q_d[dst_c] * (k_s[src_c] + k_e)).sum(dim=-1)) * scale
+        attn_c = torch.exp(logits_c - max_logit_dst) / sum_exp_dst.clamp(min=1e-12)
+        msg_c = attn_c.unsqueeze(-1) * torch.sigmoid(g_e) * v_s[src_c]
+        return msg_c.reshape(c_len, bsz, self.hidden_channels)
+
     def forward(
         self,
         z_dict: dict[str, torch.Tensor],  # {nt: [B, N_nt, D]}
@@ -396,7 +495,7 @@ class _FactorizedEdgeAttnLayer(nn.Module):
             gamma, beta = gb.chunk(2, dim=-1)
             z_film[nt] = (1.0 + gamma.unsqueeze(1)) * z + beta.unsqueeze(1)
 
-        # 2. Edge_attr-weighted multi-head attention message passing across factorized static topology
+        # 2. Edge_attr-weighted multi-head attention (two-pass memory-bounded chunking when E > edge_chunk_size)
         agg_messages: dict[str, list[torch.Tensor]] = {nt: [] for nt in z_film}
         scale = 1.0 / math.sqrt(float(self.head_dim))
 
@@ -411,7 +510,8 @@ class _FactorizedEdgeAttnLayer(nn.Module):
             n_dst = z_film[dst_t].shape[1]
             estore = scaffold[etype]
             ei = estore.edge_index
-            if ei.numel() == 0 or n_src == 0 or n_dst == 0:
+            n_edges = int(ei.shape[1])
+            if n_edges == 0 or n_src == 0 or n_dst == 0:
                 continue
 
             cat = getattr(estore, "edge_category", None)
@@ -419,17 +519,6 @@ class _FactorizedEdgeAttnLayer(nn.Module):
                 cat = cat[0]
             if cat is not None and cat not in self.allowed_edge_categories:
                 continue
-
-            ea = estore.edge_attr
-            em = estore.edge_attr_missing_mask
-            obs_e = (~em).to(ea.dtype)
-            ea_clean = ea * obs_e
-            if hasattr(estore, "evidence_tier_id") and estore.evidence_tier_id is not None:
-                ev_ids = estore.evidence_tier_id.clamp(min=0, max=len(EVIDENCE_TIER_TO_ID) + 1)
-                ev_vec = self.evidence_emb(ev_ids)
-            else:
-                ev_vec = torch.zeros((ei.shape[1], self.hidden_channels), dtype=ea.dtype, device=ea.device)
-            edge_emb = self.edge_proj[ekey](torch.cat([ea_clean, obs_e, ev_vec], dim=-1))  # [E, D]
 
             # Transpose node features to [N, B, D] for edge indexing along dim=0
             z_s = z_film[src_t].transpose(0, 1)  # [N_src, B, D]
@@ -439,20 +528,86 @@ class _FactorizedEdgeAttnLayer(nn.Module):
             k_s = self.k_proj[ekey](z_s).view(n_src, bsz, self.heads, self.head_dim)
             v_s = self.v_proj[ekey](z_s).view(n_src, bsz, self.heads, self.head_dim)
 
-            ke_ge = self.e_gate_proj[ekey](edge_emb).view(ei.shape[1], 1, self.heads, self.head_dim * 2)
-            k_e, g_e = ke_ge.chunk(2, dim=-1)  # [E, 1, H, d_h]
-
             src_idx = ei[0]
             dst_idx = ei[1]
 
-            attn_logits = ((q_d[dst_idx] * (k_s[src_idx] + k_e)).sum(dim=-1)) * scale  # [E, B, H]
-            attn_weights = pyg_softmax(attn_logits, dst_idx, num_nodes=n_dst, dim=0)  # [E, B, H]
+            if n_edges <= self.edge_chunk_size:
+                edge_emb = self._edge_emb_slice(estore, ekey, 0, n_edges)
+                ke_ge = self.e_gate_proj[ekey](edge_emb).view(n_edges, 1, self.heads, self.head_dim * 2)
+                k_e, g_e = ke_ge.chunk(2, dim=-1)
+                attn_logits = ((q_d[dst_idx] * (k_s[src_idx] + k_e)).sum(dim=-1)) * scale
+                attn_weights = pyg_softmax(attn_logits, dst_idx, num_nodes=n_dst, dim=0)
+                msg_e = (attn_weights.unsqueeze(-1) * torch.sigmoid(g_e) * v_s[src_idx]).reshape(
+                    n_edges, bsz, self.hidden_channels
+                )
+                dst_buf = torch.zeros((n_dst, bsz, self.hidden_channels), dtype=z_d.dtype, device=z_d.device)
+                dst_buf.index_add_(0, dst_idx, msg_e)
+            else:
+                chunk = self.edge_chunk_size
+                # Pass 1: numerical stability max_logit per destination node (no_grad)
+                with torch.no_grad():
+                    max_logit = torch.full(
+                        (n_dst, bsz, self.heads), float("-inf"), dtype=z_d.dtype, device=z_d.device
+                    )
+                    for c0 in range(0, n_edges, chunk):
+                        c1 = min(c0 + chunk, n_edges)
+                        edge_emb_c = self._edge_emb_slice(estore, ekey, c0, c1)
+                        k_e_c, _ = (
+                            self.e_gate_proj[ekey](edge_emb_c)
+                            .view(c1 - c0, 1, self.heads, self.head_dim * 2)
+                            .chunk(2, dim=-1)
+                        )
+                        logits_c = ((q_d[dst_idx[c0:c1]] * (k_s[src_idx[c0:c1]] + k_e_c)).sum(dim=-1)) * scale
+                        dst_exp = dst_idx[c0:c1].view(-1, 1, 1).expand(-1, bsz, self.heads)
+                        max_logit.scatter_reduce_(0, dst_exp, logits_c, reduce="amax", include_self=True)
+                    max_logit = torch.where(torch.isfinite(max_logit), max_logit, torch.zeros_like(max_logit))
 
-            msg_e = attn_weights.unsqueeze(-1) * torch.sigmoid(g_e) * v_s[src_idx]  # [E, B, H, d_h]
-            msg_e = msg_e.reshape(ei.shape[1], bsz, self.hidden_channels)  # [E, B, D]
+                # Pass 2a: accumulate softmax denominator sum_exp [N_dst, B, H]
+                sum_exp = torch.zeros((n_dst, bsz, self.heads), dtype=z_d.dtype, device=z_d.device)
+                for c0 in range(0, n_edges, chunk):
+                    c1 = min(c0 + chunk, n_edges)
+                    edge_emb_c = self._edge_emb_slice(estore, ekey, c0, c1)
+                    k_e_c, _ = (
+                        self.e_gate_proj[ekey](edge_emb_c)
+                        .view(c1 - c0, 1, self.heads, self.head_dim * 2)
+                        .chunk(2, dim=-1)
+                    )
+                    dst_c = dst_idx[c0:c1]
+                    logits_c = ((q_d[dst_c] * (k_s[src_idx[c0:c1]] + k_e_c)).sum(dim=-1)) * scale
+                    exp_c = torch.exp(logits_c - max_logit[dst_c])
+                    sum_exp.index_add_(0, dst_c, exp_c)
 
-            dst_buf = torch.zeros((n_dst, bsz, self.hidden_channels), dtype=z_d.dtype, device=z_d.device)
-            dst_buf.index_add_(0, dst_idx, msg_e)
+                # Pass 2b: weighted message aggregation per chunk (checkpointed to bound backward memory)
+                dst_buf = torch.zeros((n_dst, bsz, self.hidden_channels), dtype=z_d.dtype, device=z_d.device)
+                use_ckpt = torch.is_grad_enabled() and any(
+                    t.requires_grad for t in (q_d, k_s, v_s)
+                )
+                for c0 in range(0, n_edges, chunk):
+                    c1 = min(c0 + chunk, n_edges)
+                    src_c = src_idx[c0:c1]
+                    dst_c = dst_idx[c0:c1]
+                    edge_emb_c = self._edge_emb_slice(estore, ekey, c0, c1)
+                    max_c = max_logit[dst_c]
+                    sum_c = sum_exp[dst_c]
+                    if use_ckpt:
+                        msg_c = torch_checkpoint(
+                            partial(self._chunk_weighted_msg, ekey=ekey, scale=scale),
+                            q_d,
+                            k_s,
+                            v_s,
+                            edge_emb_c,
+                            src_c,
+                            dst_c,
+                            max_c,
+                            sum_c,
+                            use_reentrant=False,
+                        )
+                    else:
+                        msg_c = self._chunk_weighted_msg(
+                            q_d, k_s, v_s, edge_emb_c, src_c, dst_c, max_c, sum_c, ekey, scale
+                        )
+                    dst_buf.index_add_(0, dst_c, msg_c)
+
             agg_messages[dst_t].append(dst_buf.transpose(0, 1))  # [B, N_dst, D]
 
         out_dict: dict[str, torch.Tensor] = {}
@@ -477,11 +632,13 @@ class FactorizedFiLMMessagePassing(nn.Module):
         dropout: float = 0.1,
         allowed_edge_categories: tuple[str, ...] = EDGE_CATEGORIES,
         extra_edge_schemas: dict[tuple[str, str, str], int] | None = None,
+        edge_chunk_size: int = 16384,
     ) -> None:
         super().__init__()
         self.hidden_channels = int(hidden_channels)
         self.state_dim = int(state_dim)
         self.num_layers = int(num_layers)
+        self.edge_chunk_size = max(1, int(edge_chunk_size))
 
         self.input_proj = nn.ModuleDict()
         for nt in NODE_TYPES:
@@ -511,6 +668,7 @@ class FactorizedFiLMMessagePassing(nn.Module):
                     dropout=dropout,
                     allowed_edge_categories=allowed_edge_categories,
                     extra_edge_schemas=extra_edge_schemas,
+                    edge_chunk_size=self.edge_chunk_size,
                 )
                 for _ in range(self.num_layers)
             ]
@@ -607,6 +765,7 @@ class MultiPASSimplexHead(nn.Module):
         pas_site_class: torch.Tensor,  # [N_pas]
         cis_reg_pas_edge_index: torch.Tensor,  # [2, E_rp]
         cis_reg_pas_edge_weight: torch.Tensor,  # [E_rp]
+        pas_reliable_mask: torch.Tensor | None = None,  # [B, N_pas]
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         bsz, n_pas, _ = z_pas.shape
         n_genes = z_gene.shape[1]
@@ -655,11 +814,16 @@ class MultiPASSimplexHead(nn.Module):
             )
             logits = logits + F.softplus(self.raw_apa_prior_scale) * prior_logit
 
-        # Strict per-gene simplex normalization via torch_geometric.utils.softmax
-        pas_probs = pyg_softmax(logits.transpose(0, 1), idx_gene, num_nodes=n_genes, dim=0).transpose(0, 1)
+        # Strict masked per-gene simplex & Dirichlet concentrations with exact E[Dir(alpha)] == pas_probs
         s_gene_emb = self.state_proj(state_vectors).unsqueeze(1).expand(-1, n_genes, -1)
         total_conc = F.softplus(self.conc_mlp(torch.cat([z_gene, s_gene_emb], dim=-1)).squeeze(-1)) + 1.0  # [B, N_genes]
-        alpha = total_conc[:, idx_gene] * pas_probs + self.min_concentration
+        alpha, pas_probs = compute_masked_simplex_with_concentration(
+            logits,
+            total_conc,
+            idx_gene,
+            pas_reliable_mask,
+            min_concentration=self.min_concentration,
+        )
         return logits, alpha, pas_probs
 
 
@@ -722,11 +886,28 @@ class UTRDecayAbundanceHead(nn.Module):
         pas_site_class: torch.Tensor,  # [N_pas]
         cis_reg_pas_edge_index: torch.Tensor,  # [2, E_rp]
         cis_reg_pas_edge_weight: torch.Tensor,  # [E_rp]
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        total_umi_per_sample: torch.Tensor | None = None,  # [B]
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
         bsz, n_genes, _ = z_gene.shape
         n_pas = z_pas.shape[1]
         dev = z_gene.device
         dt = z_gene.dtype
+        idx_gene = pas_to_gene_idx.to(device=dev, dtype=torch.long)
+
+        if total_umi_per_sample is not None:
+            exposure = (total_umi_per_sample.to(device=dev, dtype=dt).view(bsz, 1) / 1e4).clamp(min=1e-6)
+        else:
+            exposure = torch.ones((bsz, 1), device=dev, dtype=dt)
 
         s_emb = self.state_proj(state_vectors).unsqueeze(1).expand(-1, n_genes, -1)
         tx_in = torch.cat([s_emb, z_gene], dim=-1)
@@ -735,12 +916,23 @@ class UTRDecayAbundanceHead(nn.Module):
         if not self.couple_utr_abundance:
             zeros_g = torch.zeros_like(tx_drive)
             zeros_p = torch.zeros((bsz, n_pas), device=dev, dtype=dt)
-            log1p_mu_gene = F.softplus(tx_drive.clamp(min=-15.0, max=15.0))
-            mu_gene = torch.expm1(log1p_mu_gene)
-            idx_gene = pas_to_gene_idx.to(device=dev, dtype=torch.long)
+            log1p_mu_cp10k = F.softplus(tx_drive.clamp(min=-15.0, max=15.0))
+            mu_cp10k = torch.expm1(log1p_mu_cp10k)
+            mu_gene = mu_cp10k * exposure
+            log1p_mu_gene = torch.log1p(mu_gene)
             mu_isoform = mu_gene[:, idx_gene] * pas_probs
             log1p_mu_isoform = torch.log1p(mu_isoform)
-            return log1p_mu_gene, mu_gene, mu_isoform, log1p_mu_isoform, tx_drive, zeros_g, zeros_p, zeros_p
+            return (
+                log1p_mu_gene,
+                log1p_mu_cp10k,
+                mu_gene,
+                mu_isoform,
+                log1p_mu_isoform,
+                tx_drive,
+                zeros_g,
+                zeros_p,
+                zeros_p,
+            )
 
         # Aggregate cis-bound AUBP (decay_rate, expression_effect) and IPA (ipa_suppression) exposure per PAS
         aubp_ctx = torch.zeros((bsz, n_pas, 2), device=dev, dtype=dt)
@@ -782,13 +974,16 @@ class UTRDecayAbundanceHead(nn.Module):
         utr_survival_gene.index_add_(1, idx_gene, pas_probs * (psi_aubp + psi_ipa))
 
         eta = (tx_drive + utr_survival_gene).clamp(min=-15.0, max=15.0)
-        log1p_mu_gene = F.softplus(eta)
-        mu_gene = torch.expm1(log1p_mu_gene)
+        log1p_mu_cp10k = F.softplus(eta)
+        mu_cp10k = torch.expm1(log1p_mu_cp10k)
+        mu_gene = mu_cp10k * exposure
+        log1p_mu_gene = torch.log1p(mu_gene)
         mu_isoform = mu_gene[:, idx_gene] * pas_probs
         log1p_mu_isoform = torch.log1p(mu_isoform)
 
         return (
             log1p_mu_gene,
+            log1p_mu_cp10k,
             mu_gene,
             mu_isoform,
             log1p_mu_isoform,
@@ -814,6 +1009,7 @@ class UTRNNetV02SimplexModel(nn.Module):
         min_concentration: float = 0.05,
         allowed_edge_categories: tuple[str, ...] = EDGE_CATEGORIES,
         scaffold_graph: HeteroData | None = None,
+        edge_chunk_size: int = 16384,
     ) -> None:
         super().__init__()
         self.hidden_channels = int(hidden_channels)
@@ -834,6 +1030,7 @@ class UTRNNetV02SimplexModel(nn.Module):
             dropout=dropout,
             allowed_edge_categories=allowed_edge_categories,
             extra_edge_schemas=extra_edge_schemas or None,
+            edge_chunk_size=edge_chunk_size,
         )
         self.simplex_head = MultiPASSimplexHead(
             hidden_channels=self.hidden_channels,
@@ -882,6 +1079,8 @@ class UTRNNetV02SimplexModel(nn.Module):
         pas_rank_pos: torch.Tensor,
         pas_site_class: torch.Tensor,
         *,
+        pas_reliable_mask: torch.Tensor | None = None,
+        total_umi_per_sample: torch.Tensor | None = None,
         v_intrinsic: torch.Tensor | None = None,
     ) -> UTRNNetV02Output:
         dev = state_vectors.device
@@ -906,10 +1105,12 @@ class UTRNNetV02SimplexModel(nn.Module):
             pas_site_class=pas_site_class,
             cis_reg_pas_edge_index=cis_ei,
             cis_reg_pas_edge_weight=cis_ew,
+            pas_reliable_mask=pas_reliable_mask,
         )
 
         (
             log1p_mu_gene,
+            log1p_mu_cp10k,
             mu_gene,
             mu_isoform,
             log1p_mu_isoform,
@@ -929,6 +1130,7 @@ class UTRNNetV02SimplexModel(nn.Module):
             pas_site_class=pas_site_class,
             cis_reg_pas_edge_index=cis_ei,
             cis_reg_pas_edge_weight=cis_ew,
+            total_umi_per_sample=total_umi_per_sample,
         )
 
         apa_metrics = derive_apa_metrics_from_simplex_torch(
@@ -945,6 +1147,7 @@ class UTRNNetV02SimplexModel(nn.Module):
             pas_concentrations=pas_alpha,
             pas_probs=pas_probs,
             log1p_mu_gene=log1p_mu_gene,
+            log1p_mu_cp10k=log1p_mu_cp10k,
             mu_gene=mu_gene,
             mu_isoform=mu_isoform,
             log1p_mu_isoform=log1p_mu_isoform,
@@ -960,10 +1163,12 @@ class UTRNNetV02SimplexModel(nn.Module):
         out: UTRNNetV02Output,
         *,
         pas_counts: torch.Tensor,
-        gene_log1p_cp10k: torch.Tensor,
         pas_to_gene_idx: torch.Tensor,
+        gene_counts: torch.Tensor | None = None,
+        gene_log1p_cp10k: torch.Tensor | None = None,
         pas_reliable_mask: torch.Tensor | None = None,
         gene_eval_mask: torch.Tensor | None = None,
+        gene_abundance_eval_mask: torch.Tensor | None = None,
         dm_weight: float = 1.0,
         jsd_weight: float = 0.5,
         abundance_weight: float = 4.0,
@@ -971,7 +1176,7 @@ class UTRNNetV02SimplexModel(nn.Module):
         min_gene_umi_dm: float = 1.0,
         min_gene_umi_jsd: float = 10.0,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        """Compute joint masked Dirichlet-Multinomial + JSD + UTR-coupled abundance loss."""
+        """Compute joint masked Dirichlet-Multinomial + JSD + depth-aware UTR-coupled abundance loss."""
         dev = out.pas_probs.device
         n_genes = out.log1p_mu_gene.shape[1]
 
@@ -994,26 +1199,44 @@ class UTRNNetV02SimplexModel(nn.Module):
             min_gene_umi=min_gene_umi_jsd,
         )
 
-        # Gene expression Huber loss (masked by gene_eval_mask)
-        tgt_expr = gene_log1p_cp10k.to(dev)
-        if gene_eval_mask is not None:
-            g_mask = gene_eval_mask.to(device=dev, dtype=torch.bool)
-            expr_loss = F.huber_loss(out.log1p_mu_gene[g_mask], tgt_expr[g_mask], delta=1.0) if bool(g_mask.any()) else out.log1p_mu_gene.sum() * 0.0
+        # Raw-count gene expression supervision (depth/exposure scaled) with fallback to CP10k if raw counts omitted
+        abund_mask = gene_abundance_eval_mask if gene_abundance_eval_mask is not None else gene_eval_mask
+        if gene_counts is not None:
+            raw_g = gene_counts.to(dev).clamp(min=0.0)
+            tgt_expr = torch.log1p(raw_g)
+            mu_gene_emp = raw_g
+            pred_expr = out.log1p_mu_gene
+        elif gene_log1p_cp10k is not None:
+            tgt_expr = gene_log1p_cp10k.to(dev)
+            mu_gene_emp = torch.expm1(tgt_expr.clamp(max=15.0))
+            pred_expr = out.log1p_mu_cp10k
         else:
-            expr_loss = F.huber_loss(out.log1p_mu_gene, tgt_expr, delta=1.0)
+            raise ValueError("compute_loss requires either `gene_counts` or `gene_log1p_cp10k`.")
 
-        # Expected isoform availability loss on reliable genes with non-zero PAS coverage
+        if abund_mask is not None:
+            g_mask = abund_mask.to(device=dev, dtype=torch.bool)
+            expr_loss = F.huber_loss(pred_expr[g_mask], tgt_expr[g_mask], delta=1.0) if bool(g_mask.any()) else pred_expr.sum() * 0.0
+        else:
+            expr_loss = F.huber_loss(pred_expr, tgt_expr, delta=1.0)
+
+        # Expected isoform availability loss restricted strictly to genes with COMPLETE PAS reliability
         m_bool = torch.ones_like(out.pas_probs, dtype=torch.bool) if pas_reliable_mask is None else pas_reliable_mask.to(device=dev, dtype=torch.bool)
         idx_g = pas_to_gene_idx.to(device=dev, dtype=torch.long)
         y_rel = torch.where(m_bool, pas_counts.to(dev).clamp(min=0.0), torch.zeros_like(out.pas_probs))
         y_gene = torch.zeros((out.pas_probs.shape[0], n_genes), device=dev, dtype=out.pas_probs.dtype)
         y_gene.index_add_(1, idx_g, y_rel)
-        valid_iso = m_bool & (y_gene[:, idx_g] >= min_gene_umi_dm)
-        if gene_eval_mask is not None:
-            valid_iso = valid_iso & gene_eval_mask.to(device=dev, dtype=torch.bool)[:, idx_g]
+
+        n_tot_g = torch.zeros((out.pas_probs.shape[0], n_genes), device=dev, dtype=torch.float32)
+        n_rel_g = torch.zeros((out.pas_probs.shape[0], n_genes), device=dev, dtype=torch.float32)
+        n_tot_g.index_add_(1, idx_g, torch.ones_like(m_bool, dtype=torch.float32))
+        n_rel_g.index_add_(1, idx_g, m_bool.to(torch.float32))
+        all_pas_reliable = (n_tot_g > 0.0) & (n_rel_g == n_tot_g)
+
+        valid_iso = m_bool & all_pas_reliable[:, idx_g] & (y_gene[:, idx_g] >= min_gene_umi_dm)
+        if abund_mask is not None:
+            valid_iso = valid_iso & abund_mask.to(device=dev, dtype=torch.bool)[:, idx_g]
         if bool(valid_iso.any()):
             p_emp = y_rel / y_gene[:, idx_g].clamp(min=1.0)
-            mu_gene_emp = torch.expm1(tgt_expr.clamp(max=15.0))
             log1p_iso_emp = torch.log1p(mu_gene_emp[:, idx_g] * p_emp)
             iso_loss = F.huber_loss(out.log1p_mu_isoform[valid_iso], log1p_iso_emp[valid_iso], delta=1.0)
         else:
