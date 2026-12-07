@@ -399,26 +399,39 @@ class OrthologBridge:
             if m_rec is not None and m_rec != h_rec:
                 self._ambiguous_ci.add(ci)
 
-        # Propagate ambiguity across any record linked to an ambiguous symbol/ID
-        for rec in self.records:
-            h_ci = rec.human_symbol.upper() if rec.human_symbol else None
-            m_ci = rec.mouse_symbol.upper() if rec.mouse_symbol else None
-            h_eid = _strip_ensembl_version(rec.human_ensembl_id) if rec.human_ensembl_id else None
-            m_eid = _strip_ensembl_version(rec.mouse_ensembl_id) if rec.mouse_ensembl_id else None
-            if (
-                (h_ci and h_ci in self._ambiguous_ci)
-                or (m_ci and m_ci in self._ambiguous_ci)
-                or (h_eid and h_eid in self._ambiguous_ens)
-                or (m_eid and m_eid in self._ambiguous_ens)
-            ):
-                if h_ci:
-                    self._ambiguous_ci.add(h_ci)
-                if m_ci:
-                    self._ambiguous_ci.add(m_ci)
-                if h_eid:
-                    self._ambiguous_ens.add(h_eid)
-                if m_eid:
-                    self._ambiguous_ens.add(m_eid)
+        # Propagate ambiguity across any record linked to an ambiguous symbol, ID, or alias
+        changed = True
+        while changed:
+            changed = False
+            for rec in self.records:
+                h_ci = rec.human_symbol.upper() if rec.human_symbol else None
+                m_ci = rec.mouse_symbol.upper() if rec.mouse_symbol else None
+                h_eid = _strip_ensembl_version(rec.human_ensembl_id) if rec.human_ensembl_id else None
+                m_eid = _strip_ensembl_version(rec.mouse_ensembl_id) if rec.mouse_ensembl_id else None
+                alias_cis = [a.strip().upper() for a in rec.aliases if a.strip()]
+                if (
+                    (h_ci and h_ci in self._ambiguous_ci)
+                    or (m_ci and m_ci in self._ambiguous_ci)
+                    or (h_eid and h_eid in self._ambiguous_ens)
+                    or (m_eid and m_eid in self._ambiguous_ens)
+                    or any(aci in self._ambiguous_alias_ci for aci in alias_cis)
+                ):
+                    if h_ci and h_ci not in self._ambiguous_ci:
+                        self._ambiguous_ci.add(h_ci)
+                        changed = True
+                    if m_ci and m_ci not in self._ambiguous_ci:
+                        self._ambiguous_ci.add(m_ci)
+                        changed = True
+                    if h_eid and h_eid not in self._ambiguous_ens:
+                        self._ambiguous_ens.add(h_eid)
+                        changed = True
+                    if m_eid and m_eid not in self._ambiguous_ens:
+                        self._ambiguous_ens.add(m_eid)
+                        changed = True
+                    for aci in alias_cis:
+                        if aci not in self._ambiguous_alias_ci:
+                            self._ambiguous_alias_ci.add(aci)
+                            changed = True
 
         # Remove collided keys from positive maps so lookups fail closed
         for ci in self._ambiguous_ci:
@@ -656,9 +669,10 @@ class OrthologBridge:
 
         h_sym_col = _pick("human_symbol", "hgnc_symbol", "symbol_human", "gene_symbol_human", "human_gene_symbol")
         m_sym_col = _pick("mouse_symbol", "mgi_symbol", "symbol_mouse", "gene_symbol_mouse", "mouse_gene_symbol")
+        m_var_col = _pick("h5ad_var_name")
         h_ens_col = _pick("human_ensembl_id", "ensembl_id_human", "human_ensembl", "ensembl_human")
         m_ens_col = _pick("mouse_ensembl_id", "ensembl_id_mouse", "mouse_ensembl", "ensembl_mouse")
-        hom_col = _pick("homology_type", "orthology_type", "mapping_type")
+        hom_col = _pick("homology_type", "orthology_type", "mapping_type", "ortholog_status")
         alias_col = _pick("aliases", "alias")
 
         if h_sym_col is None and m_sym_col is None:
@@ -675,19 +689,23 @@ class OrthologBridge:
         for _, row in df.iterrows():
             h_sym = _clean(row[h_sym_col]) if h_sym_col else None
             m_sym = _clean(row[m_sym_col]) if m_sym_col else None
+            m_var = _clean(row[m_var_col]) if m_var_col else None
             h_ens = _strip_ensembl_version(_clean(row[h_ens_col])) if (h_ens_col and _clean(row[h_ens_col])) else None
             m_ens = _strip_ensembl_version(_clean(row[m_ens_col])) if (m_ens_col and _clean(row[m_ens_col])) else None
             raw_hom = _clean(row[hom_col]) if hom_col else None
 
             if raw_hom is not None:
                 hom_norm = raw_hom.lower()
-                if hom_norm in {"1:1", "one2one", "ortholog_one2one"}:
+                if hom_norm in {"1:1", "one2one", "ortholog_one2one"} or hom_norm.startswith("1to1_"):
                     hom: HomologyType = "one2one"
-                elif hom_norm in {"mouse_only", "mouse-specific"}:
+                elif hom_norm in {"mouse_only", "mouse-specific"} or hom_norm.startswith("mouse_only"):
                     hom = "mouse_only"
-                elif hom_norm in {"human_only", "human-specific"}:
+                elif hom_norm in {"human_only", "human-specific"} or hom_norm.startswith("human_only"):
                     hom = "human_only"
-                elif hom_norm in {"one2many", "many2one", "many2many", "ortholog_one2many", "ortholog_many2many"}:
+                elif (
+                    hom_norm in {"one2many", "many2one", "many2many", "ortholog_one2many", "ortholog_many2many", "many_to_many_ambiguous", "1tomany_unique_primary"}
+                    or "many" in hom_norm
+                ):
                     hom = "many2many"
                 else:
                     hom = "ambiguous"
@@ -699,6 +717,10 @@ class OrthologBridge:
                 hom = "human_only"
             else:
                 hom = "ambiguous"
+
+            # Disambiguate secondary GENCODE duplicate-symbol loci (e.g. Ddit3-1 alongside 1to1 Ddit3)
+            if hom != "one2one" and h_sym is None and m_var is not None and m_sym is not None and m_var != m_sym:
+                m_sym = m_var
 
             aliases: tuple[str, ...] = ()
             if alias_col:

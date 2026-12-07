@@ -224,3 +224,80 @@ def test_fixed_mask_multi_graph_batch_preserves_intrinsic_prior():
     )
     train_masked_reconstruction(model, [graph, graph.clone()], config)
     assert observed == {"intrinsic_vector": True, "pas_site_class": True}
+
+
+def test_regulator_and_cpa_factor_abundance_masking_synchronized():
+    from utrnnet.priors import consolidate_prior_with_scpolaseq
+    import pandas as pd
+
+    prior = build_preassembled_regulatory_prior_graph(seed=5)
+    reg_df = pd.DataFrame([{"regulator": "NUDT21", "mean_umi_per_cell": 2.4, "abundance_factor": 1.15}])
+    cpa_df = pd.DataFrame([{"factor": "NUDT21", "mean_expr": 2.4, "pct_expressing": 0.9}])
+    cons = consolidate_prior_with_scpolaseq(
+        prior,
+        regulator_abundance_by_population=reg_df,
+        cpa_expression_by_population=cpa_df,
+        population_name="SyncPop",
+    )
+    reg_idx = cons["regulator"].regulator_symbols.index("NUDT21")
+    cpa_idx = cons["cpa_factor"].cpa_symbols.index("NUDT21")
+
+    # 1. Masking regulator NUDT21 col 0 must zero and mask cpa_factor NUDT21 cols :2
+    mask_reg = {nt: torch.zeros_like(cons[nt].x_missing_mask) for nt in cons.node_types}
+    mask_reg["regulator"][reg_idx, 0] = True
+    batch_reg = apply_feature_mask_with_leakage_guard(cons, mask_ratio=0.0, explicit_node_mask=mask_reg)
+    assert torch.all(batch_reg.masked_data["cpa_factor"].x[cpa_idx, :2] == 0.0)
+    assert torch.all(batch_reg.masked_data["cpa_factor"].x_missing_mask[cpa_idx, :2])
+
+    # 2. Masking cpa_factor NUDT21 col 0 must zero and mask regulator NUDT21 cols :2 and incident edges
+    mask_cpa = {nt: torch.zeros_like(cons[nt].x_missing_mask) for nt in cons.node_types}
+    mask_cpa["cpa_factor"][cpa_idx, 0] = True
+    batch_cpa = apply_feature_mask_with_leakage_guard(cons, mask_ratio=0.0, explicit_node_mask=mask_cpa)
+    assert torch.all(batch_cpa.masked_data["regulator"].x[reg_idx, :2] == 0.0)
+    assert torch.all(batch_cpa.masked_data["regulator"].x_missing_mask[reg_idx, :2])
+    er_ei = batch_cpa.masked_data[("population", "expresses_regulator", "regulator")].edge_index
+    er_hit = er_ei[1] == reg_idx
+    assert bool(er_hit.any())
+    assert torch.all(batch_cpa.masked_data[("population", "expresses_regulator", "regulator")].edge_attr[er_hit, :2] == 0.0)
+    assert torch.all(batch_cpa.masked_data[("population", "expresses_regulator", "regulator")].edge_attr_missing_mask[er_hit, :2])
+
+
+def test_cis_reg_seed_mask_not_mutated_across_shared_gene(tmp_path: Path):
+    """Masking regulator A (targets gene 0) must not mutate `cis_reg_masked` to include B and wipe gene 1."""
+    data = _build_synthetic_two_gene_graph(tmp_path)
+    # Build minimal regulator -> gene connectivity: reg 0 -> gene 0, reg 1 -> gene 0 & gene 1
+    assert data["gene"].x.shape[0] == 2
+    assert data["regulator"].x.shape[0] >= 2
+    g = data.clone()
+    g[("regulator", "candidate_regulation", "gene")].edge_index = torch.tensor([[0, 1, 1], [0, 0, 1]], dtype=torch.long)
+    g[("regulator", "candidate_regulation", "gene")].edge_attr = torch.ones((3, 5), dtype=torch.float32)
+    g[("regulator", "candidate_regulation", "gene")].edge_attr_missing_mask = torch.zeros((3, 5), dtype=torch.bool)
+    g[("regulator", "candidate_regulation", "gene")].evidence_tier_id = torch.ones((3,), dtype=torch.long)
+    g[("gene", "rev_candidate_regulation", "regulator")].edge_index = torch.tensor([[0, 0, 1], [0, 1, 1]], dtype=torch.long)
+    g[("gene", "rev_candidate_regulation", "regulator")].edge_attr = torch.ones((3, 5), dtype=torch.float32)
+    g[("gene", "rev_candidate_regulation", "regulator")].edge_attr_missing_mask = torch.zeros((3, 5), dtype=torch.bool)
+    g[("gene", "rev_candidate_regulation", "regulator")].evidence_tier_id = torch.ones((3,), dtype=torch.long)
+    # Also isolate candidate_binding so reg 0 does not directly touch gene 1's regulatory regions
+    g[("regulatory_region", "candidate_binding", "regulator")].edge_index = torch.zeros((2, 0), dtype=torch.long)
+    g[("regulatory_region", "candidate_binding", "regulator")].edge_attr = torch.zeros((0, 5), dtype=torch.float32)
+    g[("regulatory_region", "candidate_binding", "regulator")].edge_attr_missing_mask = torch.zeros((0, 5), dtype=torch.bool)
+    g[("regulatory_region", "candidate_binding", "regulator")].evidence_tier_id = torch.zeros((0,), dtype=torch.long)
+    g[("regulator", "rev_candidate_binding", "regulatory_region")].edge_index = torch.zeros((2, 0), dtype=torch.long)
+    g[("regulator", "rev_candidate_binding", "regulatory_region")].edge_attr = torch.zeros((0, 5), dtype=torch.float32)
+    g[("regulator", "rev_candidate_binding", "regulatory_region")].edge_attr_missing_mask = torch.zeros((0, 5), dtype=torch.bool)
+    g[("regulator", "rev_candidate_binding", "regulatory_region")].evidence_tier_id = torch.zeros((0,), dtype=torch.long)
+
+    explicit_mask = {nt: torch.zeros_like(g[nt].x_missing_mask) for nt in g.node_types}
+    explicit_mask["regulator"][0, 5] = True  # Mask ONLY reg 0 cis-dosage
+    batch = apply_feature_mask_with_leakage_guard(g, mask_ratio=0.0, explicit_node_mask=explicit_mask)
+    masked = batch.masked_data
+
+    # Gene 0 and shared regulator 1 are sanitized
+    assert torch.all(masked["gene"].x[0, 3:6] == 0.0)
+    assert torch.all(masked["gene"].x_missing_mask[0, 3:6])
+    assert torch.all(masked["regulator"].x[1, 5:7] == 0.0)
+    assert torch.all(masked["regulator"].x_missing_mask[1, 5:7])
+
+    # Gene 1 (only targeted by regulator 1, NOT seeded in explicit_mask) must remain intact
+    assert torch.allclose(masked["gene"].x[1, 3:6], g["gene"].x[1, 3:6])
+    assert torch.equal(masked["gene"].x_missing_mask[1, 3:6], g["gene"].x_missing_mask[1, 3:6])

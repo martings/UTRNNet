@@ -403,7 +403,7 @@ def validate_mammary_v02_cohort(
 
     seen_ids: set[str] = set()
     qc_clusters: set[str] = set()
-    epoch_state_qc: dict[tuple[str, str], list[str]] = {}
+    epoch_state_qc_records: dict[tuple[str, str], list[MammaryV02StateRecord]] = {}
 
     for rec in records:
         if rec.sample_cluster in seen_ids:
@@ -431,8 +431,8 @@ def validate_mammary_v02_cohort(
             and rec.consensus_state in CANONICAL_MAMMARY_CONSENSUS_STATES_V02
         ):
             qc_clusters.add(rec.sample_cluster)
-            epoch_state_qc.setdefault((rec.epoch_label, rec.consensus_state), []).append(
-                rec.sample_cluster
+            epoch_state_qc_records.setdefault((rec.epoch_label, rec.consensus_state), []).append(
+                rec
             )
         elif rec.n_cells < min_cells_per_cluster:
             warnings.append(
@@ -465,20 +465,27 @@ def validate_mammary_v02_cohort(
             tr_errors.append(
                 f"OT Transition {tr.transition_id} has empty source_states or target_states."
             )
-        for st in tr.source_states:
-            if st not in CANONICAL_MAMMARY_CONSENSUS_STATES_V02:
-                tr_errors.append(f"OT Transition {tr.transition_id} references unknown source_state '{st}'.")
-            elif tr.source_epoch in CANONICAL_MAMMARY_EPOCHS_V02 and (tr.source_epoch, st) not in epoch_state_qc:
-                tr_errors.append(
-                    f"OT Transition {tr.transition_id} source ({tr.source_epoch}, {st}) has no QC-passing records."
-                )
-        for st in tr.target_states:
-            if st not in CANONICAL_MAMMARY_CONSENSUS_STATES_V02:
-                tr_errors.append(f"OT Transition {tr.transition_id} references unknown target_state '{st}'.")
-            elif tr.target_epoch in CANONICAL_MAMMARY_EPOCHS_V02 and (tr.target_epoch, st) not in epoch_state_qc:
-                tr_errors.append(
-                    f"OT Transition {tr.transition_id} target ({tr.target_epoch}, {st}) has no QC-passing records."
-                )
+        for role, epoch, states in (
+            ("source", tr.source_epoch, tr.source_states),
+            ("target", tr.target_epoch, tr.target_states),
+        ):
+            for st in states:
+                if st not in CANONICAL_MAMMARY_CONSENSUS_STATES_V02:
+                    tr_errors.append(
+                        f"OT Transition {tr.transition_id} references unknown {role}_state '{st}'."
+                    )
+                elif epoch in CANONICAL_MAMMARY_EPOCHS_V02:
+                    matching_recs = epoch_state_qc_records.get((epoch, st), [])
+                    if not matching_recs:
+                        tr_errors.append(
+                            f"OT Transition {tr.transition_id} {role} ({epoch}, {st}) has no QC-passing records."
+                        )
+                    elif not any(r.empirical_lineage == tr.lineage_branch for r in matching_recs):
+                        observed_lineages = sorted({r.empirical_lineage for r in matching_recs})
+                        tr_errors.append(
+                            f"OT Transition {tr.transition_id} {role} ({epoch}, {st}) has no QC-passing records "
+                            f"matching lineage '{tr.lineage_branch}' (found {observed_lineages})."
+                        )
 
         errors.extend(tr_errors)
         if not tr_errors:

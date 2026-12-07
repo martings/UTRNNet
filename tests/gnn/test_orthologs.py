@@ -107,3 +107,77 @@ def test_load_ortholog_bridge_tsv(tmp_path: Path):
     assert bridge.to_human_symbol("ENSMUSG00000000010") == "GENE_A"
     # many2many must not map 1:1 across species
     assert bridge.to_human_symbol("GeneM2m") is None
+
+
+def test_rbp_prior_registry_ensembl_ids_match_ortholog_bridge():
+    from utrnnet.priors.orthologs import get_default_ortholog_bridge
+
+    bridge = get_default_ortholog_bridge()
+    for sym, rec in RBP_PRIOR_REGISTRY.items():
+        assert bridge.to_human_ensembl_id(sym) == rec.ensembl_id_human, f"{sym} human Ensembl mismatch"
+        assert bridge.to_mouse_ensembl_id(sym) == rec.ensembl_id_mouse, f"{sym} mouse Ensembl mismatch"
+
+
+def test_ambiguous_ortholog_aliases_blocked_and_phase1_tsv_schema(tmp_path: Path):
+    from utrnnet.priors.orthologs import OrthologBridge, OrthologRecord
+
+    conflict_bridge = OrthologBridge(
+        [
+            OrthologRecord(
+                human_symbol="GENE_A",
+                mouse_symbol="MouseA",
+                human_ensembl_id="ENSG00000000101",
+                mouse_ensembl_id="ENSMUSG00000000101",
+                homology_type="one2one",
+                aliases=("AliasConf",),
+            ),
+            OrthologRecord(
+                human_symbol="GENE_A",
+                mouse_symbol="MouseB",
+                human_ensembl_id="ENSG00000000101",
+                mouse_ensembl_id="ENSMUSG00000000102",
+                homology_type="one2one",
+            ),
+        ]
+    )
+    assert conflict_bridge.is_ambiguous("GENE_A") is True
+    assert conflict_bridge.is_ambiguous("AliasConf") is True
+    assert conflict_bridge.to_mouse_symbol("AliasConf") is None
+    assert conflict_bridge.to_human_symbol("AliasConf") is None
+
+    phase1_tsv = tmp_path / "phase1_orthologs.tsv"
+    pd.DataFrame(
+        [
+            {
+                "ensembl_id_mouse": "ENSMUSG00000025408",
+                "mouse_symbol": "Ddit3",
+                "h5ad_var_name": "Ddit3",
+                "human_symbol": "DDIT3",
+                "ensembl_id_human": "ENSG00000175197",
+                "ortholog_status": "1to1_mgi",
+            },
+            {
+                "ensembl_id_mouse": "ENSMUSG00000116429",
+                "mouse_symbol": "Ddit3",
+                "h5ad_var_name": "Ddit3-1",
+                "human_symbol": "",
+                "ensembl_id_human": "",
+                "ortholog_status": "many_to_many_ambiguous",
+            },
+            {
+                "ensembl_id_mouse": "ENSMUSG00000102693",
+                "mouse_symbol": "4933401J01Rik",
+                "h5ad_var_name": "4933401J01Rik",
+                "human_symbol": "",
+                "ensembl_id_human": "",
+                "ortholog_status": "mouse_only_no_human_ortholog",
+            },
+        ]
+    ).to_csv(phase1_tsv, sep="\t", index=False)
+
+    tsv_bridge = load_ortholog_bridge_tsv(phase1_tsv)
+    assert tsv_bridge.to_human_symbol("Ddit3") == "DDIT3"
+    assert tsv_bridge.to_human_symbol("ENSMUSG00000025408") == "DDIT3"
+    assert tsv_bridge.to_human_symbol("Ddit3-1") is None
+    assert tsv_bridge.to_human_symbol("ENSMUSG00000116429") is None
+    assert tsv_bridge.to_human_symbol("4933401J01Rik") is None

@@ -310,8 +310,19 @@ def test_graph_builder_connects_cnot4_srsf1_srsf2_and_generic_candidate_regulati
     assert cr_reg_syms == bound_reg_syms
     assert len(cr_reg_syms) > 4
 
+    # Derived candidate_regulation edges preserve motif_heuristic provenance and missing interaction_score
+    from utrnnet.contracts.schema import EVIDENCE_TIER_TO_ID
+    for etype in (
+        ("regulator", "candidate_regulation", "gene"),
+        ("gene", "rev_candidate_regulation", "regulator"),
+    ):
+        store = g[etype]
+        assert store.evidence_tier_id.eq(EVIDENCE_TIER_TO_ID["motif_heuristic"]).all()
+        assert torch.allclose(store.edge_attr[:, 2], torch.full_like(store.edge_attr[:, 2], 0.25))
+        assert store.edge_attr_missing_mask[:, 3].all()
 
-def test_consolidator_cpa_ortholog_add_missing_and_multi_population():
+
+def test_consolidator_cpa_ortholog_add_missing_and_multi_population(tmp_path: Path):
     """Verify CPA updates, ortholog matching, add_missing_genes, and multi-population consolidation."""
     from utrnnet.priors import consolidate_prior_multi_population, consolidate_prior_with_scpolaseq
 
@@ -366,3 +377,23 @@ def test_consolidator_cpa_ortholog_add_missing_and_multi_population():
     assert multi[1].consolidated_population == "PopB"
     assert "Runx1" in multi[0]["gene"].gene_symbols
     assert "Runx1" in multi[1]["gene"].gene_symbols
+
+    # Verify `factor` alias (scPolASeq cpa.py schema) and `is_candidate_only` alignment after add_missing_genes
+    factor_df = pd.DataFrame([{"factor": "Cpsf6", "mean_expr": 2.1, "pct_expressing": 0.65}])
+    cons_factor = consolidate_prior_with_scpolaseq(
+        g_prior,
+        gene_expression_by_population=gene_df[gene_df["population"] == "PopA"],
+        cpa_expression_by_population=factor_df,
+        population_name="PopFactor",
+        add_missing_genes=True,
+    )
+    assert abs(float(cons_factor["cpa_factor"].x[cpsf6_idx, 1]) - 0.65) < 1e-5
+    for etype in cons_factor.edge_types:
+        store = cons_factor[etype]
+        assert store.is_candidate_only.shape[0] == store.edge_index.shape[1]
+
+    pt_path = tmp_path / "test_cons_factor_roundtrip.pt"
+    save_hetero_data(cons_factor, pt_path)
+    reloaded = load_hetero_data(pt_path)
+    for etype in reloaded.edge_types:
+        assert reloaded[etype].is_candidate_only.shape[0] == reloaded[etype].edge_index.shape[1]

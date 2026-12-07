@@ -243,3 +243,8 @@ def test_mammary_v02_epochs_consensus_states_and_ot_validation():
         target_epoch="E5_Gestation_14.5dpc",
     )
     assert validate_mammary_v02_cohort(records, [bad_reversal]).passed is False
+
+    bad_lineage = replace(ot_tr, lineage_branch="Basal / Myoepithelial")
+    bad_lineage_rep = validate_mammary_v02_cohort(records, [bad_lineage])
+    assert bad_lineage_rep.passed is False
+    assert any("matching lineage" in err for err in bad_lineage_rep.errors)

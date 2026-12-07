@@ -127,7 +127,7 @@ def consolidate_prior_with_scpolaseq(
     ):
         cpa_df = cpa_expression_by_population.copy()
         cpa_col = next(
-            (c for c in ("cpa_factor", "regulator", "gene_symbol", "symbol") if c in cpa_df.columns),
+            (c for c in ("cpa_factor", "factor", "regulator", "gene_symbol", "symbol") if c in cpa_df.columns),
             None,
         )
         if cpa_col is not None:
@@ -343,8 +343,9 @@ def _append_edge_row(
     new_miss = torch.tensor([missing], dtype=torch.bool)
     tier_id = EVIDENCE_TIER_TO_ID[tier_name]
     new_tier = torch.tensor([tier_id], dtype=torch.long)
+    was_empty = store.edge_index.numel() == 0
 
-    if store.edge_index.numel() == 0:
+    if was_empty:
         store.edge_index = new_edge
         store.edge_attr = new_attr
         store.edge_attr_missing_mask = new_miss
@@ -354,6 +355,14 @@ def _append_edge_row(
         store.edge_attr = torch.cat([store.edge_attr, new_attr], dim=0)
         store.edge_attr_missing_mask = torch.cat([store.edge_attr_missing_mask, new_miss], dim=0)
         store.evidence_tier_id = torch.cat([store.evidence_tier_id, new_tier], dim=0)
+
+    if hasattr(store, "is_candidate_only"):
+        is_cand = getattr(store, "edge_category", None) == "inferred_candidate"
+        new_cand = torch.tensor([is_cand], dtype=torch.bool, device=store.edge_index.device)
+        if was_empty or store.is_candidate_only.numel() == 0:
+            store.is_candidate_only = new_cand
+        else:
+            store.is_candidate_only = torch.cat([store.is_candidate_only, new_cand], dim=0)
 
     labels = getattr(store, "evidence_tier_labels", None)
     if labels is not None:

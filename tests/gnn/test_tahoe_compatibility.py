@@ -156,3 +156,54 @@ def test_mammary_epithelial_programs_with_mouse_ortholog_bridge():
     )
     assert unbridged.is_out_of_domain is True
     assert unbridged.n_shared_genes == 0
+
+    # When MAMMARY_EPITHELIAL_PROGRAMS is active (no cell_cycle_proliferation key), cc_penalty must be 0.0
+    assert bridged.cell_cycle_divergence_penalty == 0.0
+    assert bridged.functional_compatibility_score == pytest.approx(1.0)
+
+
+def test_human_ensembl_normalization_and_jaccard_ood_warning():
+    from utrnnet.tahoe import MAMMARY_EPITHELIAL_PROGRAMS
+
+    # Human Ensembl IDs must normalize via ortholog bridge even when reference_species='human'
+    human_ens = {
+        "ENSG00000066044": 1.0,  # ELAVL1
+        "ENSG00000128016": 2.0,  # ZFP36
+        "ENSG00000167005": 3.0,  # NUDT21
+        "ENSG00000111605": 4.0,  # CPSF6
+    }
+    mouse_ens = {
+        "ENSMUSG00000040028": 1.0,  # Elavl1
+        "ENSMUSG00000044786": 2.0,  # Zfp36
+        "ENSMUSG00000031754": 3.0,  # Nudt21
+        "ENSMUSG00000055531": 4.0,  # Cpsf6
+    }
+    res = evaluate_domain_compatibility(
+        human_ens,
+        mouse_ens,
+        reference_species="human",
+        target_species="mouse",
+        use_ortholog_bridge=True,
+        programs={"rna_apa": MAMMARY_EPITHELIAL_PROGRAMS["mammary_rna_apa_machinery"]},
+    )
+    assert res.n_shared_genes == 4
+    assert res.shared_gene_jaccard == 1.0
+    assert res.program_correlations["rna_apa"] == pytest.approx(1.0)
+    assert res.is_out_of_domain is False
+
+    # OOD triggered purely by low Jaccard (while score >= threshold) must not emit score < threshold warning
+    genes = REFERENCE_FUNCTIONAL_PROGRAMS["rna_processing_apa"]["genes"]
+    ref = {g: float(i + 1) for i, g in enumerate(genes)}
+    tgt = {**ref, **{f"EXTRA_{j}": float(j) for j in range(12)}}
+    jaccard_ood = evaluate_domain_compatibility(
+        ref,
+        tgt,
+        min_shared_gene_jaccard=0.60,
+        min_compatibility_score=0.50,
+    )
+    assert jaccard_ood.is_out_of_domain is True
+    assert jaccard_ood.shared_gene_jaccard < 0.60
+    assert jaccard_ood.functional_compatibility_score >= 0.50
+    joined = " ".join(jaccard_ood.safeguard_warnings)
+    assert "Shared gene Jaccard overlap" in joined
+    assert "< 0.500" not in joined

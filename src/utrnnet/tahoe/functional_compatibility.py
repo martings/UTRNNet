@@ -119,14 +119,20 @@ def _normalize_expression_map_to_human(
     species: str,
     use_ortholog_bridge: bool,
 ) -> dict[str, float]:
-    """Map expression keys to canonical human symbols when cross-species bridging is enabled."""
-    if not use_ortholog_bridge or species.strip().lower() in {"human", "hg38", "grch38", "hsapiens", "homo_sapiens"}:
+    """Map expression keys to canonical human symbols when ortholog bridging is enabled."""
+    _ = species  # kept in signature for backwards compatibility
+    if not use_ortholog_bridge:
         return expr
     mapped: dict[str, float] = {}
+    canonical_seen: set[str] = set()
     for raw_sym, val in expr.items():
         human_sym = to_human_symbol(raw_sym, strict=False)
         key = human_sym if human_sym is not None else raw_sym
-        mapped[key] = float(val)
+        if raw_sym == key:
+            mapped[key] = float(val)
+            canonical_seen.add(key)
+        elif key not in mapped and key not in canonical_seen:
+            mapped[key] = float(val)
     return mapped
 
 
@@ -200,25 +206,39 @@ def evaluate_domain_compatibility(
 
     mean_corr = float(np.mean(valid_corrs)) if valid_corrs else 0.0
 
-    # Cell cycle divergence penalty: if reference cell line has high cell-cycle expression
-    # while target has very low or discordant cell-cycle expression
-    cc_corr = prog_corrs.get("cell_cycle_proliferation", 0.0)
-    cc_penalty = max(0.0, float(0.5 * (1.0 - cc_corr)))
+    # Cell cycle divergence penalty: only apply when cell_cycle_proliferation is in active_programs
+    if "cell_cycle_proliferation" in active_programs:
+        cc_corr = prog_corrs.get("cell_cycle_proliferation", 0.0)
+        cc_penalty = max(0.0, float(0.5 * (1.0 - cc_corr)))
+    else:
+        cc_penalty = 0.0
 
     # Exploratory compatibility heuristic in [0.0, 1.0].
     raw_index = 0.5 * shared_jaccard + 0.5 * max(0.0, mean_corr) - 0.2 * cc_penalty
     compatibility_score = float(np.clip(raw_index, 0.0, 1.0))
 
-    is_ood = (
-        compatibility_score < min_compatibility_score
-        or shared_jaccard < min_shared_gene_jaccard
-    )
+    low_score = compatibility_score < min_compatibility_score
+    low_jaccard = shared_jaccard < min_shared_gene_jaccard
+    is_ood = low_score or low_jaccard
 
     if is_ood:
-        warnings.append(
-            f"Functional compatibility score ({compatibility_score:.3f} < {min_compatibility_score:.3f}) marks comparison "
-            f"OUT-OF-DOMAIN. Inferred responses must not be claimed as observed primary cell measurements."
-        )
+        if low_score and low_jaccard:
+            warnings.append(
+                f"Functional compatibility score ({compatibility_score:.3f} < {min_compatibility_score:.3f}) "
+                f"and shared gene Jaccard overlap ({shared_jaccard:.2%} < {min_shared_gene_jaccard:.2%}) mark comparison "
+                f"OUT-OF-DOMAIN. Inferred responses must not be claimed as observed primary cell measurements."
+            )
+        elif low_score:
+            warnings.append(
+                f"Functional compatibility score ({compatibility_score:.3f} < {min_compatibility_score:.3f}) marks comparison "
+                f"OUT-OF-DOMAIN. Inferred responses must not be claimed as observed primary cell measurements."
+            )
+        else:
+            warnings.append(
+                f"Shared gene Jaccard overlap ({shared_jaccard:.2%} < {min_shared_gene_jaccard:.2%}) marks comparison "
+                f"OUT-OF-DOMAIN (functional compatibility score={compatibility_score:.3f}). "
+                f"Inferred responses must not be claimed as observed primary cell measurements."
+            )
 
     return DomainCompatibilityAssessment(
         reference_context=reference_context,

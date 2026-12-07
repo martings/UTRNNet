@@ -17,7 +17,7 @@ References:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Literal, Sequence
+from typing import Any, Dict, Literal, Optional, Sequence
 import numpy as np
 
 
@@ -413,14 +413,14 @@ def derive_apa_metrics_from_simplex(
     site_classes: Sequence[str] | None = None,
     genomic_positions: Sequence[float] | None = None,
     normalize: bool = True,
-) -> dict[str, Any]:
+) -> Dict[str, Any]:
     """Analytically derive all canonical scalar APA metrics from a strand-ordered PAS simplex.
 
     Args:
         pas_proportions: Non-negative usage weights ordered from proximal (index 0) to distal (index K-1).
         site_classes: Optional per-site class labels (e.g., `'intronic_ipa'`, `'3primeExtended'`, `'exonic'`).
         genomic_positions: Optional normalized genomic positions in `[0, 1]` (0=proximal, 1=distal).
-            If omitted, falls back to uniform rank positions `i / (K - 1)`.
+            If omitted, `magnetization_genomic` is returned as `None` (never substituted with rank magnetization).
         normalize: If True, normalizes positive weights to sum to 1.0; if False, requires sum == 1.0.
 
     Returns:
@@ -445,8 +445,6 @@ def derive_apa_metrics_from_simplex(
     k = int(p.size)
     if site_classes is not None and len(site_classes) != k:
         raise ValueError(f"site_classes length ({len(site_classes)}) must match K ({k}).")
-    if genomic_positions is not None and len(genomic_positions) != k:
-        raise ValueError(f"genomic_positions length ({len(genomic_positions)}) must match K ({k}).")
 
     if k == 1:
         si = 0.0
@@ -458,11 +456,17 @@ def derive_apa_metrics_from_simplex(
 
     if genomic_positions is not None:
         x_gen = np.asarray(genomic_positions, dtype=float)
+        if x_gen.ndim != 1 or x_gen.size != k:
+            raise ValueError(
+                f"genomic_positions must be a 1D vector of length K ({k}), got shape {x_gen.shape}."
+            )
+        if not np.all(np.isfinite(x_gen)):
+            raise ValueError("genomic_positions must contain only finite values.")
         if np.any(x_gen < -1e-6) or np.any(x_gen > 1.0 + 1e-6):
             raise ValueError("genomic_positions must lie in [0, 1].")
-        m_gen = float(np.sum(p * (2.0 * x_gen - 1.0)))
+        m_gen: Optional[float] = float(np.clip(float(np.sum(p * (2.0 * x_gen - 1.0))), -1.0, 1.0))
     else:
-        m_gen = m_rank
+        m_gen = None
 
     pos_mask = p > 0.0
     entropy = float(-np.sum(p[pos_mask] * np.log2(p[pos_mask]))) if np.any(pos_mask) else 0.0
@@ -482,7 +486,7 @@ def derive_apa_metrics_from_simplex(
         "shortening_index": float(np.clip(si, 0.0, 1.0)),
         "proximal_pas_fraction": float(np.clip(p[0], 0.0, 1.0)),
         "magnetization_rank": float(np.clip(m_rank, -1.0, 1.0)),
-        "magnetization_genomic": float(np.clip(m_gen, -1.0, 1.0)),
+        "magnetization_genomic": m_gen,
         "apa_entropy": max(0.0, entropy),
         "ipa_fraction": float(np.clip(ipa_frac, 0.0, 1.0)),
         "extended3p_fraction": float(np.clip(ext3p_frac, 0.0, 1.0)),

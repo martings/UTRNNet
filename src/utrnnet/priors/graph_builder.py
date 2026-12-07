@@ -446,17 +446,20 @@ def build_preassembled_regulatory_prior_graph(
             edge_missing_dict[("gene", "rev_modulates_apa", "cpa_factor")].append([False, False, False, False, False])
             edge_tier_dict[("gene", "rev_modulates_apa", "cpa_factor")].append(EVIDENCE_TIER_TO_ID["curated_literature_and_correlation"])
 
-        # Regulator candidate regulation of gene (derived generically from bound regulatory regions)
+        # Regulator candidate regulation of gene (preserves motif_heuristic provenance from candidate_binding)
+        cand_reg_attr = [1.0, 0.85, EVIDENCE_TIER_FACTORS["motif_heuristic"], 0.0, 1.0]
+        cand_reg_missing = [False, False, False, True, False]
+        cand_reg_tier = EVIDENCE_TIER_TO_ID["motif_heuristic"]
         for r_idx in sorted(gene_bound_reg_indices):
             edge_dict[("regulator", "candidate_regulation", "gene")].append((r_idx, g_idx))
-            edge_attr_dict[("regulator", "candidate_regulation", "gene")].append([1.0, 1.0, 0.85, 0.5, 1.0])
-            edge_missing_dict[("regulator", "candidate_regulation", "gene")].append([False, False, False, False, False])
-            edge_tier_dict[("regulator", "candidate_regulation", "gene")].append(EVIDENCE_TIER_TO_ID["external_database"])
+            edge_attr_dict[("regulator", "candidate_regulation", "gene")].append(cand_reg_attr)
+            edge_missing_dict[("regulator", "candidate_regulation", "gene")].append(cand_reg_missing)
+            edge_tier_dict[("regulator", "candidate_regulation", "gene")].append(cand_reg_tier)
 
             edge_dict[("gene", "rev_candidate_regulation", "regulator")].append((g_idx, r_idx))
-            edge_attr_dict[("gene", "rev_candidate_regulation", "regulator")].append([1.0, 1.0, 0.85, 0.5, 1.0])
-            edge_missing_dict[("gene", "rev_candidate_regulation", "regulator")].append([False, False, False, False, False])
-            edge_tier_dict[("gene", "rev_candidate_regulation", "regulator")].append(EVIDENCE_TIER_TO_ID["external_database"])
+            edge_attr_dict[("gene", "rev_candidate_regulation", "regulator")].append(cand_reg_attr)
+            edge_missing_dict[("gene", "rev_candidate_regulation", "regulator")].append(cand_reg_missing)
+            edge_tier_dict[("gene", "rev_candidate_regulation", "regulator")].append(cand_reg_tier)
 
     # Population expresses regulator
     for r_idx in range(n_regs):

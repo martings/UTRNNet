@@ -120,7 +120,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
     "ELAVL1": RBPPriorRecord(
         rbp_symbol="ELAVL1",
         ensembl_id_human="ENSG00000066044",
-        ensembl_id_mouse="ENSMUSG00000057287",
+        ensembl_id_mouse="ENSMUSG00000040028",
         functional_class=RBPFunctionalClass.AUBP_STABILIZING,
         intrinsic_vector=IntrinsicRegulatoryVector(
             decay_rate=-0.95,
@@ -162,8 +162,8 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
     ),
     "ELAVL2": RBPPriorRecord(
         rbp_symbol="ELAVL2",
-        ensembl_id_human="ENSG00000107104",
-        ensembl_id_mouse="ENSMUSG00000028574",
+        ensembl_id_human="ENSG00000107105",
+        ensembl_id_mouse="ENSMUSG00000008489",
         functional_class=RBPFunctionalClass.AUBP_STABILIZING,
         intrinsic_vector=IntrinsicRegulatoryVector(
             decay_rate=-0.85,
@@ -192,7 +192,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
     "ZFP36": RBPPriorRecord(
         rbp_symbol="ZFP36",
         ensembl_id_human="ENSG00000128016",
-        ensembl_id_mouse="ENSMUSG00000045027",
+        ensembl_id_mouse="ENSMUSG00000044786",
         functional_class=RBPFunctionalClass.AUBP_DESTABILIZING,
         intrinsic_vector=IntrinsicRegulatoryVector(
             decay_rate=0.95,
@@ -234,7 +234,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
     "ZFP36L1": RBPPriorRecord(
         rbp_symbol="ZFP36L1",
         ensembl_id_human="ENSG00000185650",
-        ensembl_id_mouse="ENSMUSG00000021319",
+        ensembl_id_mouse="ENSMUSG00000021127",
         functional_class=RBPFunctionalClass.AUBP_DESTABILIZING,
         intrinsic_vector=IntrinsicRegulatoryVector(
             decay_rate=0.90,
@@ -268,7 +268,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
     "KHSRP": RBPPriorRecord(
         rbp_symbol="KHSRP",
         ensembl_id_human="ENSG00000088247",
-        ensembl_id_mouse="ENSMUSG00000030588",
+        ensembl_id_mouse="ENSMUSG00000007670",
         functional_class=RBPFunctionalClass.AUBP_DESTABILIZING,
         intrinsic_vector=IntrinsicRegulatoryVector(
             decay_rate=0.85,
@@ -292,8 +292,8 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
     ),
     "HNRNPD": RBPPriorRecord(
         rbp_symbol="HNRNPD",
-        ensembl_id_human="ENSG00000109971",
-        ensembl_id_mouse="ENSMUSG00000029273",
+        ensembl_id_human="ENSG00000138668",
+        ensembl_id_mouse="ENSMUSG00000000568",
         functional_class=RBPFunctionalClass.AUBP_DESTABILIZING,
         intrinsic_vector=IntrinsicRegulatoryVector(
             decay_rate=0.80,
@@ -326,7 +326,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
     "CNOT4": RBPPriorRecord(
         rbp_symbol="CNOT4",
         ensembl_id_human="ENSG00000080802",
-        ensembl_id_mouse="ENSMUSG00000029673",
+        ensembl_id_mouse="ENSMUSG00000038784",
         functional_class=RBPFunctionalClass.AUBP_DESTABILIZING,
         intrinsic_vector=IntrinsicRegulatoryVector(
             decay_rate=0.85,
@@ -354,8 +354,8 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
     # -------------------------------------------------------------
     "NUDT21": RBPPriorRecord(
         rbp_symbol="NUDT21",
-        ensembl_id_human="ENSG00000122026",
-        ensembl_id_mouse="ENSMUSG00000021303",
+        ensembl_id_human="ENSG00000167005",
+        ensembl_id_mouse="ENSMUSG00000031754",
         functional_class=RBPFunctionalClass.CPA_CFIM,
         intrinsic_vector=IntrinsicRegulatoryVector(
             decay_rate=-0.10,
@@ -389,8 +389,8 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
     ),
     "CPSF6": RBPPriorRecord(
         rbp_symbol="CPSF6",
-        ensembl_id_human="ENSG00000116663",
-        ensembl_id_mouse="ENSMUSG00000024765",
+        ensembl_id_human="ENSG00000111605",
+        ensembl_id_mouse="ENSMUSG00000055531",
         functional_class=RBPFunctionalClass.CPA_CFIM,
         intrinsic_vector=IntrinsicRegulatoryVector(
             decay_rate=-0.10,
@@ -414,8 +414,8 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
     ),
     "CSTF2": RBPPriorRecord(
         rbp_symbol="CSTF2",
-        ensembl_id_human="ENSG00000101882",
-        ensembl_id_mouse="ENSMUSG00000000042",
+        ensembl_id_human="ENSG00000101811",
+        ensembl_id_mouse="ENSMUSG00000031256",
         functional_class=RBPFunctionalClass.CPA_CSTF,
         intrinsic_vector=IntrinsicRegulatoryVector(
             decay_rate=0.10,
@@ -441,7 +441,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
     "PABPN1": RBPPriorRecord(
         rbp_symbol="PABPN1",
         ensembl_id_human="ENSG00000100836",
-        ensembl_id_mouse="ENSMUSG00000028751",
+        ensembl_id_mouse="ENSMUSG00000022194",
         functional_class=RBPFunctionalClass.CPA_PABPN,
         intrinsic_vector=IntrinsicRegulatoryVector(
             decay_rate=-0.20,
@@ -466,8 +466,8 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
     ),
     "PABPC1": RBPPriorRecord(
         rbp_symbol="PABPC1",
-        ensembl_id_human="ENSG00000114062",
-        ensembl_id_mouse="ENSMUSG00000022463",
+        ensembl_id_human="ENSG00000070756",
+        ensembl_id_mouse="ENSMUSG00000022283",
         functional_class=RBPFunctionalClass.CPA_PABPC,
         intrinsic_vector=IntrinsicRegulatoryVector(
             decay_rate=-0.60,
@@ -496,7 +496,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
     "SNRNP70": RBPPriorRecord(
         rbp_symbol="SNRNP70",
         ensembl_id_human="ENSG00000104852",
-        ensembl_id_mouse="ENSMUSG00000020199",
+        ensembl_id_mouse="ENSMUSG00000063511",
         functional_class=RBPFunctionalClass.SPLICING_TELESCRIPTING,
         intrinsic_vector=IntrinsicRegulatoryVector(
             decay_rate=-0.10,
@@ -521,8 +521,8 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
     ),
     "SNRPA": RBPPriorRecord(
         rbp_symbol="SNRPA",
-        ensembl_id_human="ENSG00000124484",
-        ensembl_id_mouse="ENSMUSG00000019943",
+        ensembl_id_human="ENSG00000077312",
+        ensembl_id_mouse="ENSMUSG00000061479",
         functional_class=RBPFunctionalClass.SPLICING_TELESCRIPTING,
         intrinsic_vector=IntrinsicRegulatoryVector(
             decay_rate=0.00,
@@ -547,7 +547,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
     "U2AF2": RBPPriorRecord(
         rbp_symbol="U2AF2",
         ensembl_id_human="ENSG00000063244",
-        ensembl_id_mouse="ENSMUSG00000020478",
+        ensembl_id_mouse="ENSMUSG00000030435",
         functional_class=RBPFunctionalClass.SPLICING_3SS,
         intrinsic_vector=IntrinsicRegulatoryVector(
             decay_rate=0.00,
@@ -597,7 +597,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
     "SRSF2": RBPPriorRecord(
         rbp_symbol="SRSF2",
         ensembl_id_human="ENSG00000161547",
-        ensembl_id_mouse="ENSMUSG00000020822",
+        ensembl_id_mouse="ENSMUSG00000034120",
         functional_class=RBPFunctionalClass.SPLICING_SR,
         intrinsic_vector=IntrinsicRegulatoryVector(
             decay_rate=0.00,
@@ -622,7 +622,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
     "PTBP1": RBPPriorRecord(
         rbp_symbol="PTBP1",
         ensembl_id_human="ENSG00000011304",
-        ensembl_id_mouse="ENSMUSG00000006494",
+        ensembl_id_mouse="ENSMUSG00000006498",
         functional_class=RBPFunctionalClass.POLYPYRIMIDINE_REPRESSOR,
         intrinsic_vector=IntrinsicRegulatoryVector(
             decay_rate=0.10,
@@ -647,7 +647,7 @@ RBP_PRIOR_REGISTRY: dict[str, RBPPriorRecord] = {
     "TARDBP": RBPPriorRecord(
         rbp_symbol="TARDBP",
         ensembl_id_human="ENSG00000120948",
-        ensembl_id_mouse="ENSMUSG00000039556",
+        ensembl_id_mouse="ENSMUSG00000041459",
         functional_class=RBPFunctionalClass.SPLICING_TELESCRIPTING,
         intrinsic_vector=IntrinsicRegulatoryVector(
             decay_rate=-0.10,
