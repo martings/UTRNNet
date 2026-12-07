@@ -425,4 +425,12 @@ def test_consolidator_cpa_ortholog_add_missing_and_multi_population(tmp_path: Pa
     )
     assert cons_dup["gene"].gene_symbols.count("Runx1") == 1
     assert cons_dup["gene"].node_ids.count("gene:Runx1") == 1
+    from utrnnet.priors.orthologs import to_human_symbol
+
+    lsp1_human_symbol = to_human_symbol("Lsp1")
+    assert lsp1_human_symbol is not None
+    assert sum(
+        to_human_symbol(symbol) == lsp1_human_symbol
+        for symbol in cons_dup["gene"].gene_symbols
+    ) == 1
     assert validate_cell_regulatory_state(cons_dup).valid is True
