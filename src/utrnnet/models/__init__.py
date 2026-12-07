@@ -5,6 +5,20 @@ from .hetero_gnn import (
     TypedHeteroMessagePassingLayer,
     UTRNNetHeteroGNN,
 )
+from .longitudinal_field import (
+    LONGITUDINAL_FIELD_EPISTEMIC_BOUNDARY,
+    CoupledStateRegulatorVelocity,
+    EpochTransportCoupling,
+    LongitudinalPushforwardDataset,
+    LongitudinalRolloutResult,
+    LongitudinalTransitionBatch,
+    LongitudinalVectorFieldOutput,
+    MammaryLongitudinalVectorField,
+    assert_no_cell_level_pairing,
+    build_synthetic_longitudinal_cohort,
+    coarsen_cellrank2_to_metacells,
+    compute_sinkhorn_w2_distance,
+)
 from .simplex_field import (
     FactorizedFiLMMessagePassing,
     MultiPASSimplexHead,
@@ -20,7 +34,15 @@ from .simplex_field import (
 )
 
 __all__ = [
+    "CoupledStateRegulatorVelocity",
+    "EpochTransportCoupling",
     "FactorizedFiLMMessagePassing",
+    "LONGITUDINAL_FIELD_EPISTEMIC_BOUNDARY",
+    "LongitudinalPushforwardDataset",
+    "LongitudinalRolloutResult",
+    "LongitudinalTransitionBatch",
+    "LongitudinalVectorFieldOutput",
+    "MammaryLongitudinalVectorField",
     "MultiPASSimplexHead",
     "PerturbationConditionedHead",
     "TrivialNonGraphBaseline",
@@ -29,10 +51,14 @@ __all__ = [
     "UTRNNetHeteroGNN",
     "UTRNNetV02Output",
     "UTRNNetV02SimplexModel",
+    "assert_no_cell_level_pairing",
+    "build_synthetic_longitudinal_cohort",
+    "coarsen_cellrank2_to_metacells",
     "compute_active_pas_mask",
     "compute_masked_dirichlet_multinomial_nll",
     "compute_masked_simplex_jsd",
     "compute_masked_simplex_with_concentration",
+    "compute_sinkhorn_w2_distance",
     "derive_apa_metrics_from_simplex_torch",
     "extract_cis_regulator_pas_incidence",
 ]
