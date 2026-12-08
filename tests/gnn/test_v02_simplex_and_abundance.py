@@ -1,11 +1,13 @@
 """Phase 3 tests: factorized FiLM GNN, Multi-PAS simplex head, Dirichlet-Multinomial masking, UTR-decay coupling, and 5-baseline benchmark."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
+from torch_geometric.data import HeteroData
 
 from utrnnet.contracts.apa_metrics import derive_apa_metrics_from_simplex
 from utrnnet.contracts.schema import AMBIGUITY_STATUS_TO_CODE, EVIDENCE_TIER_FACTORS
@@ -31,9 +33,13 @@ from utrnnet.models import (
     compute_masked_simplex_with_concentration,
     derive_apa_metrics_from_simplex_torch,
 )
+from utrnnet.models.simplex_field import _FactorizedEdgeAttnLayer
 from utrnnet.training import set_reproducible_seed
 
-BUNDLE_DIR = Path("/scratch/users/megas/scPolASeq_downstream/mammary_gland/utrnnet_v02_bundle")
+BUNDLE_DIR = Path(os.environ.get(
+    "MAMMARY_UTRNNET_BUNDLE",
+    "/scratch/users/megas/scPolASeq_downstream/mammary_gland/utrnnet_v02_bundle",
+))
 
 
 def test_per_gene_simplex_normalization_and_isoform_conservation():
@@ -461,6 +467,62 @@ def test_bundle_metacell_and_cell_loader_tier_a_tier_b_and_smoke_benchmark():
         assert np.isfinite(m.log1p_mu_mse), f"{name} log1p_mu_mse non-finite"
 
 
+@pytest.mark.skipif(os.environ.get("UTRNNET_RUN_FULL_BENCHMARK") != "1", reason="full GPU benchmark is opt-in")
+@pytest.mark.parametrize("tier", ["tier_a", "tier_b"])
+@pytest.mark.parametrize("split_strategy", ["replicate", "gene"])
+def test_full_canonical_scaffold_benchmark(tier, split_strategy, tmp_path):
+    """Evaluate all five controls against the full model on the canonical graph."""
+    scaffold_path = BUNDLE_DIR / "priors" / "mammary_static_scaffold_graph.pt"
+    assert scaffold_path.is_file(), f"Canonical scaffold is missing at {scaffold_path}"
+    device = torch.device(os.environ.get("UTRNNET_BENCHMARK_DEVICE", "cuda"))
+    if device.type == "cuda":
+        assert torch.cuda.is_available(), "CUDA requested but unavailable"
+
+    train = FactorizedMammaryDataset.from_bundle(
+        BUNDLE_DIR, tier=tier, split="train", split_strategy=split_strategy, scaffold_path=scaffold_path
+    )
+    test = FactorizedMammaryDataset.from_bundle(
+        BUNDLE_DIR, tier=tier, split="test", split_strategy=split_strategy, scaffold_graph=train.scaffold_graph
+    )
+    assert train.scaffold_graph["gene"].num_nodes == 3831
+    assert bool(train.gene_eval_mask.any()) and bool(test.gene_eval_mask.any())
+    if split_strategy == "replicate":
+        assert set(train.sample_ids).isdisjoint(test.sample_ids)
+    else:
+        assert not bool((train.gene_eval_mask.any(dim=0) & test.gene_eval_mask.any(dim=0)).any())
+
+    output_root = Path(os.environ.get("UTRNNET_BENCHMARK_OUTPUT", str(tmp_path)))
+    report = run_v02_simplex_benchmark(
+        train.scaffold_graph,
+        train,
+        test,
+        config=V02BenchmarkConfig(device=str(device), measure_cuda_peak=True),
+        output_dir=output_root / tier / split_strategy,
+    )
+    if device.type == "cuda":
+        assert report.full_model_peak_cuda_bytes is not None
+        assert report.full_model_peak_cuda_bytes < 10_000_000_000
+
+    assert len(report.metrics_by_model) == 6
+    full = report.metrics_by_model["utrnnet_v02_full"]
+    assert full.n_reliable_pas_genes > 0
+    lower_is_better = ("jsd", "log1p_mu_isoform_mse", "dirichlet_calibration_error")
+    higher_is_better = (
+        "si_pearson", "si_spearman", "m_genomic_pearson", "m_genomic_spearman", "ipa_pearson", "ipa_spearman"
+    )
+    failed = []
+    for name, baseline in report.metrics_by_model.items():
+        if name == "utrnnet_v02_full":
+            continue
+        failed.extend(
+            f"{name}/{metric}" for metric in lower_is_better if not getattr(full, metric) < getattr(baseline, metric)
+        )
+        failed.extend(
+            f"{name}/{metric}" for metric in higher_is_better if not getattr(full, metric) > getattr(baseline, metric)
+        )
+    assert not failed, failed
+
+
 def test_chunked_attention_parity_and_gradients():
     """Verify two-pass memory-bounded chunked attention matches unchunked forward outputs and gradients."""
     set_reproducible_seed(17)
@@ -543,6 +605,46 @@ def test_chunked_attention_parity_and_gradients():
         if p1.grad is not None or p2.grad is not None:
             assert p1.grad is not None and p2.grad is not None
             assert torch.allclose(p1.grad, p2.grad, atol=1e-4, rtol=1e-4), f"Gradient mismatch in {n1}"
+
+
+def test_chunked_attention_does_not_save_edge_activations():
+    edge_type = ("regulatory_region", "candidate_binding", "regulator")
+    scaffold = HeteroData()
+    edge_ids = torch.arange(37)
+    edges = scaffold[edge_type]
+    edges.edge_index = torch.stack([edge_ids % 5, edge_ids % 6])
+    edges.edge_attr = torch.randn(37, 5)
+    edges.edge_attr_missing_mask = torch.zeros_like(edges.edge_attr, dtype=torch.bool)
+    x = {"regulatory_region": torch.randn(3, 5, 8), "regulator": torch.randn(3, 7, 8)}
+    layer = _FactorizedEdgeAttnLayer(hidden_channels=8, state_dim=2, heads=2, edge_chunk_size=11)
+    saved_edge_shapes = []
+
+    def record_saved_tensor(tensor):
+        if tensor.is_floating_point() and tensor.ndim >= 2 and tensor.shape[0] == 11:
+            saved_edge_shapes.append(tensor.shape)
+        return tensor.detach()
+
+    with torch.autograd.graph.saved_tensors_hooks(record_saved_tensor, lambda tensor: tensor):
+        out = layer(x, scaffold, torch.randn(3, 10))["regulator"]
+        out.square().mean().backward()
+
+    assert not saved_edge_shapes
+    assert torch.isfinite(out).all()  # Includes a destination with no edges.
+
+
+def test_ridge_pas_fit_does_not_depend_on_held_out_gene_counts():
+    _, datasets = build_synthetic_mammary_cohort(n_genes=3, n_train=8, n_val=2, n_test=2, seed=29)
+    ds = datasets["train"]
+    ds.gene_eval_mask[:, 1] = False
+    held_out_sites = ds.pas_to_gene_idx == 1
+    original = RidgeRegressionBaseline().fit(ds)
+
+    ds.pas_counts[:, held_out_sites] = 0.0
+    ds.pas_counts[:, int(torch.where(held_out_sites)[0][0])] = torch.arange(1, len(ds) + 1) * 1000.0
+    changed = RidgeRegressionBaseline().fit(ds)
+
+    assert torch.equal(original.w_pas, changed.w_pas)
+    assert torch.equal(original.b_pas, changed.b_pas)
 
 
 def test_partial_pas_masking_zero_gradient_and_dirichlet_mean_consistency():
