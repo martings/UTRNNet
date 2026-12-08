@@ -456,27 +456,42 @@ class _FactorizedEdgeAttnLayer(nn.Module):
             ev_vec = torch.zeros((end - start, self.hidden_channels), dtype=ea.dtype, device=ea.device)
         return self.edge_proj[ekey](torch.cat([ea_clean, obs_e, ev_vec], dim=-1))
 
-    def _chunk_weighted_msg(
+    def _edge_logits_and_gate(
+        self,
+        q_d: torch.Tensor,
+        k_s: torch.Tensor,
+        estore: Any,
+        ekey: str,
+        scale: float,
+        start: int,
+        end: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        src, dst = estore.edge_index[:, start:end]
+        edge_emb = self._edge_emb_slice(estore, ekey, start, end)
+        projected = self.e_gate_proj[ekey](edge_emb).view(end - start, 1, self.heads, self.head_dim * 2)
+        k_e, g_e = projected.chunk(2, dim=-1)
+        logits = ((q_d[dst] * (k_s[src] + k_e)).sum(dim=-1)) * scale
+        return logits, g_e
+
+    def _attention_chunk_sums(
         self,
         q_d: torch.Tensor,
         k_s: torch.Tensor,
         v_s: torch.Tensor,
-        edge_emb_c: torch.Tensor,
-        src_c: torch.Tensor,
-        dst_c: torch.Tensor,
-        max_logit_dst: torch.Tensor,
-        sum_exp_dst: torch.Tensor,
+        max_logit: torch.Tensor,
+        *,
+        estore: Any,
         ekey: str,
         scale: float,
-    ) -> torch.Tensor:
-        c_len = src_c.shape[0]
+        start: int,
+        end: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         bsz = q_d.shape[1]
-        ke_ge = self.e_gate_proj[ekey](edge_emb_c).view(c_len, 1, self.heads, self.head_dim * 2)
-        k_e, g_e = ke_ge.chunk(2, dim=-1)
-        logits_c = ((q_d[dst_c] * (k_s[src_c] + k_e)).sum(dim=-1)) * scale
-        attn_c = torch.exp(logits_c - max_logit_dst) / sum_exp_dst.clamp(min=1e-12)
-        msg_c = attn_c.unsqueeze(-1) * torch.sigmoid(g_e) * v_s[src_c]
-        return msg_c.reshape(c_len, bsz, self.hidden_channels)
+        src, dst = estore.edge_index[:, start:end]
+        logits, g_e = self._edge_logits_and_gate(q_d, k_s, estore, ekey, scale, start, end)
+        weights = torch.exp(logits - max_logit[dst])
+        messages = weights.unsqueeze(-1) * torch.sigmoid(g_e) * v_s[src]
+        return weights, messages.reshape(end - start, bsz, self.hidden_channels)
 
     def forward(
         self,
@@ -532,10 +547,7 @@ class _FactorizedEdgeAttnLayer(nn.Module):
             dst_idx = ei[1]
 
             if n_edges <= self.edge_chunk_size:
-                edge_emb = self._edge_emb_slice(estore, ekey, 0, n_edges)
-                ke_ge = self.e_gate_proj[ekey](edge_emb).view(n_edges, 1, self.heads, self.head_dim * 2)
-                k_e, g_e = ke_ge.chunk(2, dim=-1)
-                attn_logits = ((q_d[dst_idx] * (k_s[src_idx] + k_e)).sum(dim=-1)) * scale
+                attn_logits, g_e = self._edge_logits_and_gate(q_d, k_s, estore, ekey, scale, 0, n_edges)
                 attn_weights = pyg_softmax(attn_logits, dst_idx, num_nodes=n_dst, dim=0)
                 msg_e = (attn_weights.unsqueeze(-1) * torch.sigmoid(g_e) * v_s[src_idx]).reshape(
                     n_edges, bsz, self.hidden_channels
@@ -551,62 +563,36 @@ class _FactorizedEdgeAttnLayer(nn.Module):
                     )
                     for c0 in range(0, n_edges, chunk):
                         c1 = min(c0 + chunk, n_edges)
-                        edge_emb_c = self._edge_emb_slice(estore, ekey, c0, c1)
-                        k_e_c, _ = (
-                            self.e_gate_proj[ekey](edge_emb_c)
-                            .view(c1 - c0, 1, self.heads, self.head_dim * 2)
-                            .chunk(2, dim=-1)
-                        )
-                        logits_c = ((q_d[dst_idx[c0:c1]] * (k_s[src_idx[c0:c1]] + k_e_c)).sum(dim=-1)) * scale
+                        logits_c, _ = self._edge_logits_and_gate(q_d, k_s, estore, ekey, scale, c0, c1)
                         dst_exp = dst_idx[c0:c1].view(-1, 1, 1).expand(-1, bsz, self.heads)
                         max_logit.scatter_reduce_(0, dst_exp, logits_c, reduce="amax", include_self=True)
                     max_logit = torch.where(torch.isfinite(max_logit), max_logit, torch.zeros_like(max_logit))
 
-                # Pass 2a: accumulate softmax denominator sum_exp [N_dst, B, H]
+                # Pass 2: accumulate both softmax sums. Checkpoint the edge projections and
+                # logits for both terms so backward only recomputes one chunk at a time.
                 sum_exp = torch.zeros((n_dst, bsz, self.heads), dtype=z_d.dtype, device=z_d.device)
-                for c0 in range(0, n_edges, chunk):
-                    c1 = min(c0 + chunk, n_edges)
-                    edge_emb_c = self._edge_emb_slice(estore, ekey, c0, c1)
-                    k_e_c, _ = (
-                        self.e_gate_proj[ekey](edge_emb_c)
-                        .view(c1 - c0, 1, self.heads, self.head_dim * 2)
-                        .chunk(2, dim=-1)
-                    )
-                    dst_c = dst_idx[c0:c1]
-                    logits_c = ((q_d[dst_c] * (k_s[src_idx[c0:c1]] + k_e_c)).sum(dim=-1)) * scale
-                    exp_c = torch.exp(logits_c - max_logit[dst_c])
-                    sum_exp.index_add_(0, dst_c, exp_c)
-
-                # Pass 2b: weighted message aggregation per chunk (checkpointed to bound backward memory)
                 dst_buf = torch.zeros((n_dst, bsz, self.hidden_channels), dtype=z_d.dtype, device=z_d.device)
-                use_ckpt = torch.is_grad_enabled() and any(
-                    t.requires_grad for t in (q_d, k_s, v_s)
-                )
                 for c0 in range(0, n_edges, chunk):
                     c1 = min(c0 + chunk, n_edges)
-                    src_c = src_idx[c0:c1]
                     dst_c = dst_idx[c0:c1]
-                    edge_emb_c = self._edge_emb_slice(estore, ekey, c0, c1)
-                    max_c = max_logit[dst_c]
-                    sum_c = sum_exp[dst_c]
-                    if use_ckpt:
-                        msg_c = torch_checkpoint(
-                            partial(self._chunk_weighted_msg, ekey=ekey, scale=scale),
-                            q_d,
-                            k_s,
-                            v_s,
-                            edge_emb_c,
-                            src_c,
-                            dst_c,
-                            max_c,
-                            sum_c,
-                            use_reentrant=False,
+                    compute_chunk = partial(
+                        self._attention_chunk_sums, estore=estore, ekey=ekey, scale=scale, start=c0, end=c1
+                    )
+                    if torch.is_grad_enabled():
+                        exp_c, msg_c = torch_checkpoint(
+                            compute_chunk, q_d, k_s, v_s, max_logit, use_reentrant=False, preserve_rng_state=False
                         )
                     else:
-                        msg_c = self._chunk_weighted_msg(
-                            q_d, k_s, v_s, edge_emb_c, src_c, dst_c, max_c, sum_c, ekey, scale
-                        )
-                    dst_buf.index_add_(0, dst_c, msg_c)
+                        exp_c, msg_c = compute_chunk(q_d, k_s, v_s, max_logit)
+                    # Scatter saves only the broadcast index for backward. Index-add
+                    # would also retain every chunk's input tensor.
+                    dst_c = dst_c[:, None, None]
+                    sum_exp.scatter_add_(0, dst_c.expand_as(exp_c), exp_c)
+                    dst_buf.scatter_add_(0, dst_c.expand_as(msg_c), msg_c)
+                # Every nonempty destination has a max-shifted weight of one. The
+                # clamp keeps only zero-edge destinations from dividing by zero.
+                numerator = dst_buf.view(n_dst, bsz, self.heads, self.head_dim)
+                dst_buf = (numerator / sum_exp.clamp_min(1).unsqueeze(-1)).flatten(start_dim=2)
 
             agg_messages[dst_t].append(dst_buf.transpose(0, 1))  # [B, N_dst, D]
 
@@ -1174,7 +1160,7 @@ class UTRNNetV02SimplexModel(nn.Module):
         abundance_weight: float = 4.0,
         isoform_weight: float = 0.5,
         min_gene_umi_dm: float = 1.0,
-        min_gene_umi_jsd: float = 10.0,
+        min_gene_umi_jsd: float = 20.0,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Compute joint masked Dirichlet-Multinomial + JSD + depth-aware UTR-coupled abundance loss."""
         dev = out.pas_probs.device
