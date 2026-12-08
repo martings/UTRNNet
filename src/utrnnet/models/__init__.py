@@ -19,6 +19,18 @@ from .longitudinal_field import (
     coarsen_cellrank2_to_metacells,
     compute_sinkhorn_w2_distance,
 )
+from .perturbation_v02 import (
+    BIOPHYSICAL_CHANNEL_NAMES,
+    BiophysicalPerturbationHead,
+    CisRegionTopology,
+    PerturbationV02Output,
+    UTRNNetV02PerturbationModel,
+    build_perturbation_dosage,
+    compute_cis_apa_and_aubp_drives,
+    compute_physical_region_retention,
+    extract_cis_region_topology,
+    find_regulator_indices,
+)
 from .simplex_field import (
     FactorizedFiLMMessagePassing,
     MultiPASSimplexHead,
@@ -34,6 +46,9 @@ from .simplex_field import (
 )
 
 __all__ = [
+    "BIOPHYSICAL_CHANNEL_NAMES",
+    "BiophysicalPerturbationHead",
+    "CisRegionTopology",
     "CoupledStateRegulatorVelocity",
     "EpochTransportCoupling",
     "FactorizedFiLMMessagePassing",
@@ -45,20 +60,27 @@ __all__ = [
     "MammaryLongitudinalVectorField",
     "MultiPASSimplexHead",
     "PerturbationConditionedHead",
+    "PerturbationV02Output",
     "TrivialNonGraphBaseline",
     "TypedHeteroMessagePassingLayer",
     "UTRDecayAbundanceHead",
     "UTRNNetHeteroGNN",
     "UTRNNetV02Output",
+    "UTRNNetV02PerturbationModel",
     "UTRNNetV02SimplexModel",
     "assert_no_cell_level_pairing",
+    "build_perturbation_dosage",
     "build_synthetic_longitudinal_cohort",
     "coarsen_cellrank2_to_metacells",
     "compute_active_pas_mask",
+    "compute_cis_apa_and_aubp_drives",
     "compute_masked_dirichlet_multinomial_nll",
     "compute_masked_simplex_jsd",
     "compute_masked_simplex_with_concentration",
+    "compute_physical_region_retention",
     "compute_sinkhorn_w2_distance",
     "derive_apa_metrics_from_simplex_torch",
+    "extract_cis_region_topology",
     "extract_cis_regulator_pas_incidence",
+    "find_regulator_indices",
 ]
