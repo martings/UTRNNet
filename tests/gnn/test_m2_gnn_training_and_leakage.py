@@ -233,7 +233,7 @@ def test_regulator_and_cpa_factor_abundance_masking_synchronized():
     prior = build_preassembled_regulatory_prior_graph(seed=5)
     gene_df = pd.DataFrame([{"gene_symbol": "Nudt21", "mean_umi": 2.4}])
     reg_df = pd.DataFrame([{"regulator": "NUDT21", "mean_umi_per_cell": 2.4, "abundance_factor": 1.15}])
-    cpa_df = pd.DataFrame([{"factor": "NUDT21", "mean_expr": 2.4, "pct_expressing": 0.9}])
+    cpa_df = pd.DataFrame([{"cpa_factor": "NUDT21", "mean_expr": 2.4, "pct_expressing": 0.9}])
     cons = consolidate_prior_with_scpolaseq(
         prior,
         gene_expression_by_population=gene_df,
@@ -254,16 +254,16 @@ def test_regulator_and_cpa_factor_abundance_masking_synchronized():
         assert torch.all(md["regulator"].x_missing_mask[reg_idx, :2])
         assert torch.all(md["cpa_factor"].x[cpa_idx, :2] == 0.0)
         assert torch.all(md["cpa_factor"].x_missing_mask[cpa_idx, :2])
-        eg_ei = md[("population", "expresses_gene", "gene")].edge_index
-        eg_hit = eg_ei[1] == gene_idx
-        assert bool(eg_hit.any())
-        assert torch.all(md[("population", "expresses_gene", "gene")].edge_attr[eg_hit, :2] == 0.0)
-        assert torch.all(md[("population", "expresses_gene", "gene")].edge_attr_missing_mask[eg_hit, :2])
-        er_ei = md[("population", "expresses_regulator", "regulator")].edge_index
-        er_hit = er_ei[1] == reg_idx
-        assert bool(er_hit.any())
-        assert torch.all(md[("population", "expresses_regulator", "regulator")].edge_attr[er_hit, :2] == 0.0)
-        assert torch.all(md[("population", "expresses_regulator", "regulator")].edge_attr_missing_mask[er_hit, :2])
+        for node_type, node_idx in (("gene", gene_idx), ("regulator", reg_idx)):
+            for edge_type, endpoint in (
+                (("population", f"expresses_{node_type}", node_type), 1),
+                ((node_type, f"rev_expresses_{node_type}", "population"), 0),
+            ):
+                hit = md[edge_type].edge_index[endpoint] == node_idx
+                assert bool(hit.any())
+                assert not bool(cons[edge_type].edge_attr_missing_mask[hit, :2].any())
+                assert torch.all(md[edge_type].edge_attr[hit, :2] == 0.0)
+                assert torch.all(md[edge_type].edge_attr_missing_mask[hit, :2])
 
     # 1. Masking regulator NUDT21 col 0 sanitizes gene + regulator + cpa_factor + observation edges
     mask_reg = {nt: torch.zeros_like(cons[nt].x_missing_mask) for nt in cons.node_types}
@@ -323,23 +323,32 @@ def test_cis_reg_seed_mask_not_mutated_across_shared_gene(tmp_path: Path):
 
 
 def test_explicit_population_apa_mask_sanitizes_incident_genes_and_pas():
-    """Masking observed population APA summary (cols 2:5) via explicit_node_mask must sanitize incident genes/PAS/isoforms."""
+    """Explicit population APA masks must reach incident genes and preserve unrelated observations."""
     import pandas as pd
     from utrnnet.priors import consolidate_prior_with_scpolaseq
 
-    prior = build_preassembled_regulatory_prior_graph(seed=5)
-    pop_df = pd.DataFrame([{"population": "PopObs", "n_cells": 50, "mean_shortening_index": 0.55}])
-    gene_df = pd.DataFrame([{"gene_symbol": "SAT1", "mean_umi": 3.0, "shortening_index": 0.55}])
-    pas_df = pd.DataFrame([{"gene_symbol": "SAT1", "site_type": "exonic_proximal", "pas_proportion": 0.6, "pas_umi": 20.0}])
-    data = consolidate_prior_with_scpolaseq(
-        prior,
-        population_metadata=pop_df,
-        gene_expression_by_population=gene_df,
-        pas_quantification_by_population=pas_df,
-        population_name="PopObs",
+    graphs = []
+    for symbol, population_name, shortening_index in (("SAT1", "PopObs", 0.55), ("CORO1B", "OtherPop", 0.35)):
+        prior = build_preassembled_regulatory_prior_graph(target_genes=[{"symbol": symbol}], seed=5)
+        graphs.append(
+            consolidate_prior_with_scpolaseq(
+                prior,
+                population_metadata=pd.DataFrame([{"n_cells": 50, "mean_shortening_index": shortening_index}]),
+                gene_expression_by_population=pd.DataFrame([
+                    {"gene_symbol": symbol, "mean_umi": 3.0, "shortening_index": shortening_index},
+                ]),
+                pas_quantification_by_population=pd.DataFrame([
+                    {"gene_symbol": symbol, "site_type": "exonic_proximal", "pas_proportion": 0.6, "pas_umi": 20.0},
+                ]),
+                population_name=population_name,
+            )
+        )
+    data = merge_hetero_graphs(
+        graphs,
+        strip_gene_coupled_shared_node_features=False,
     )
     assert not bool(data["population"].x_missing_mask[0, 2])
-    sat1_idx = data["gene"].gene_symbols.index("SAT1")
+    sat1_idx = data["gene"].node_ids.index("gene:SAT1")
     assert not bool(data["gene"].x_missing_mask[sat1_idx, 3])
     sat1_pas_idx = data["pas"].node_ids.index("pas:SAT1:exonic_proximal")
     assert not bool(data["pas"].x_missing_mask[sat1_pas_idx, 2])
@@ -358,3 +367,24 @@ def test_explicit_population_apa_mask_sanitizes_incident_genes_and_pas():
     sat1_iso_idx = data["utr_isoform"].node_ids.index("isoform:SAT1:exonic_proximal")
     assert masked["utr_isoform"].x[sat1_iso_idx, 2].item() == 0.0
     assert bool(masked["utr_isoform"].x_missing_mask[sat1_iso_idx, 2])
+
+    for node_type, node_id, col in (
+        ("population", "population:OtherPop", 2),
+        ("gene", "gene:CORO1B", 3),
+        ("pas", "pas:CORO1B:exonic_proximal", 2),
+        ("utr_isoform", "isoform:CORO1B:exonic_proximal", 2),
+    ):
+        idx = data[node_type].node_ids.index(node_id)
+        assert not bool(data[node_type].x_missing_mask[idx, col])
+        assert not bool(masked[node_type].x_missing_mask[idx, col])
+        assert masked[node_type].x[idx, col] == data[node_type].x[idx, col]
+
+    for edge_type, iso_endpoint in (
+        (("population", "uses_isoform", "utr_isoform"), 1),
+        (("utr_isoform", "rev_uses_isoform", "population"), 0),
+    ):
+        hit = masked[edge_type].edge_index[iso_endpoint] == sat1_iso_idx
+        assert bool(hit.any())
+        assert not bool(data[edge_type].edge_attr_missing_mask[hit, :2].any())
+        assert torch.all(masked[edge_type].edge_attr[hit, :3] == 0.0)
+        assert torch.all(masked[edge_type].edge_attr_missing_mask[hit, :3])
