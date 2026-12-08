@@ -131,10 +131,11 @@ class EpochTransportCoupling:
     target_epoch_label: str = ""
     allow_cell_level_pairing: bool = False
     transition_spec: MammaryOTTransitionSpec | None = None
+    cellrank2_matrix: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         assert_no_cell_level_pairing(self.allow_cell_level_pairing, context=f"EpochTransportCoupling:{self.step_id}")
-        if self.source_epoch_idx >= self.target_epoch_idx:
+        if not 0 <= self.source_epoch_idx < self.target_epoch_idx < N_EPOCHS:
             raise ValueError(
                 f"EpochTransportCoupling {self.step_id} must advance forward in epoch order: "
                 f"{self.source_epoch_idx} -> {self.target_epoch_idx}."
@@ -159,6 +160,11 @@ class EpochTransportCoupling:
         if bool((row_sums <= 1e-8).any()):
             raise ValueError(f"transport_matrix for {self.step_id} contains zero-mass source rows.")
         self.transport_matrix = t_clean / row_sums
+        if self.cellrank2_matrix is not None:
+            kernel = self.cellrank2_matrix.to(torch.float32)
+            if kernel.shape != (n_src, n_tgt) or not bool(torch.isfinite(kernel).all()) or bool((kernel < 0).any()):
+                raise ValueError(f"CellRank 2 matrix for {self.step_id} must match OT shape and be finite and non-negative.")
+            self.cellrank2_matrix = kernel
 
         if not self.source_epoch_label:
             self.source_epoch_label = EPOCH_IDX_TO_LABEL.get(int(self.source_epoch_idx), f"E{self.source_epoch_idx}")
@@ -177,6 +183,7 @@ class LongitudinalTransitionBatch:
     tgt_batch: FactorizedMammaryBatch
     transport_matrix: torch.Tensor
     allow_cell_level_pairing: bool = False
+    cellrank2_matrix: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         assert_no_cell_level_pairing(
@@ -193,7 +200,18 @@ class LongitudinalTransitionBatch:
             tgt_batch=self.tgt_batch.to(dev),
             transport_matrix=self.transport_matrix.to(dev),
             allow_cell_level_pairing=self.allow_cell_level_pairing,
+            cellrank2_matrix=self.cellrank2_matrix.to(dev) if self.cellrank2_matrix is not None else None,
         )
+
+    @torch.no_grad()
+    def cellrank2_fate_targets(self) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Predict target-epoch fates via metacell Markov mass on the transition's support."""
+        if self.cellrank2_matrix is None:
+            return None
+        target_fates = self.tgt_batch.state_vectors[:, CR2_FATE_SLICE].to(self.cellrank2_matrix)
+        fate_mass = self.cellrank2_matrix @ target_fates.clamp_min(0.0)
+        totals = fate_mass.sum(dim=1, keepdim=True)
+        return fate_mass / totals.clamp_min(1e-8), totals.squeeze(1) > 1e-8
 
     @torch.no_grad()
     def compute_pushforward_targets(self, min_gene_umi: float = 1.0) -> dict[str, torch.Tensor]:
@@ -348,6 +366,17 @@ class LongitudinalPushforwardDataset:
         return [c.step_id for c in self.couplings]
 
     @property
+    def endpoint_indices(self) -> torch.Tensor:
+        """Distinct row positions used by the selected transitions."""
+        if not self.couplings:
+            return torch.empty(0, dtype=torch.long)
+        return torch.cat([
+            indices.cpu()
+            for coupling in self.couplings
+            for indices in (coupling.source_indices, coupling.target_indices)
+        ]).unique()
+
+    @property
     def scaffold_graph(self) -> HeteroData | None:
         return self.dataset.scaffold_graph
 
@@ -380,6 +409,7 @@ class LongitudinalPushforwardDataset:
             tgt_batch=tgt_batch,
             transport_matrix=cp.transport_matrix.clone(),
             allow_cell_level_pairing=False,
+            cellrank2_matrix=cp.cellrank2_matrix,
         )
 
     def iter_transitions(
@@ -422,6 +452,17 @@ class LongitudinalPushforwardDataset:
         if manifest.get("allow_cell_level_pairing", False):
             raise ValueError(f"Manifest {manifest_path} violates allow_cell_level_pairing=False!")
 
+        if scaffold_graph is None and gene_ensembl_ids is None:
+            gene_catalog = pd.read_parquet(
+                bdir / "catalogs" / "genes_catalog_mm10.parquet",
+                columns=["ensembl_id_mouse", "is_active", "is_ifibyne_landmark", "pas_count"],
+            )
+            candidates = gene_catalog.loc[gene_catalog["is_active"] & (gene_catalog["pas_count"] >= min_pas_sites)]
+            # Keep landmarks first and use stable IDs rather than held-out expression to rank the panel.
+            gene_ensembl_ids = candidates.sort_values(
+                ["is_ifibyne_landmark", "ensembl_id_mouse"], ascending=[False, True],
+            )["ensembl_id_mouse"].head(max_genes).astype(str).tolist()
+
         dataset = FactorizedMammaryDataset.from_bundle(
             bdir,
             resolution="metacell",
@@ -439,6 +480,13 @@ class LongitudinalPushforwardDataset:
         ot_npz = np.load(bdir / "dynamics" / "ot_epoch_couplings_8epochs.npz", allow_pickle=True)
         ot_mc_ids = [str(x) for x in ot_npz["metacell_ids"]]
         ds_id_to_pos = {sid: idx for idx, sid in enumerate(dataset.sample_ids)}
+        cellrank2 = None
+        if (bdir / "dynamics" / "cellrank2_transition_matrix.npz").is_file():
+            ot_mc_indices = ot_npz["metacell_idxs"]
+            if len(ot_mc_ids) != len(ot_mc_indices) or len(set(ot_mc_ids)) != len(ot_mc_ids):
+                raise ValueError("CellRank 2 metacell mapping must align unique Waddington-OT IDs and indices.")
+            # Align the coarsened kernel to the very same IDs and order as the OT artifact.
+            cellrank2 = coarsen_cellrank2_to_metacells(bdir, ot_mc_indices)
 
         couplings: list[EpochTransportCoupling] = []
         for t_idx in range(N_EPOCHS - 1):
@@ -477,6 +525,11 @@ class LongitudinalPushforwardDataset:
             T_sub = T_sub[valid_rows]
             src_ds_idx = src_ds_idx[valid_rows]
             T_sub = T_sub / T_sub.sum(axis=1, keepdims=True)
+            kernel_sub = None
+            if cellrank2 is not None:
+                src_mc = src_pos_in_ot[src_ot_keep[valid_rows]]
+                tgt_mc = dst_pos_in_ot[dst_ot_keep]
+                kernel_sub = torch.from_numpy(cellrank2[np.ix_(src_mc, tgt_mc)])
 
             couplings.append(
                 EpochTransportCoupling(
@@ -487,6 +540,7 @@ class LongitudinalPushforwardDataset:
                     target_indices=torch.from_numpy(dst_ds_idx),
                     transport_matrix=torch.from_numpy(T_sub),
                     allow_cell_level_pairing=False,
+                    cellrank2_matrix=kernel_sub,
                 )
             )
 
@@ -518,11 +572,15 @@ def coarsen_cellrank2_to_metacells(
     cm = pd.read_parquet(bdir / "metadata" / "cell_metadata.parquet")
     epi = cm[cm["is_epithelial"].astype(bool)].reset_index(drop=True)
     cr_csr = sp.load_npz(bdir / "dynamics" / "cellrank2_transition_matrix.npz")
-    if cr_csr.shape[0] != len(epi):
-        raise ValueError(f"CR2 matrix size {cr_csr.shape[0]} != epithelial cell count {len(epi)}.")
+    if cr_csr.shape != (len(epi), len(epi)):
+        raise ValueError(f"CR2 matrix shape {cr_csr.shape} does not match epithelial cell count {len(epi)}.")
+    if not np.isfinite(cr_csr.data).all() or (cr_csr.data < 0).any():
+        raise ValueError("CR2 matrix must be finite and non-negative.")
 
     mc_to_pos = {int(m): i for i, m in enumerate(metacell_idxs)}
     n_mc = len(metacell_idxs)
+    if len(mc_to_pos) != n_mc:
+        raise ValueError("CR2 coarsening requires unique metacell indices.")
     col_map = np.array([mc_to_pos.get(int(m), -1) for m in epi["metacell_idx"].to_numpy()], dtype=np.int64)
     valid_cells = col_map >= 0
 
@@ -953,6 +1011,7 @@ class MammaryLongitudinalVectorField(nn.Module):
         abundance_weight: float = 2.0,
         src_anchor_weight: float = 0.25,
         min_gene_umi: float = 1.0,
+        cellrank2_kernel_weight: float = 5.0,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Compute Waddington-OT pushforward + CellRank 2 calibration + APA trajectory shift loss."""
         assert_no_cell_level_pairing(t_batch.allow_cell_level_pairing, context="compute_pushforward_loss")
@@ -995,6 +1054,14 @@ class MammaryLongitudinalVectorField(nn.Module):
         cr_kl = (p_cr_tgt * (torch.log(p_cr_tgt) - torch.log(p_cr_pred))).sum(dim=-1).mean()
         cr_brier = (vf_out.pred_next_cr_fates - targets["cr_fates_push"]).pow(2).sum(dim=-1).mean()
         cr_loss = cr_kl + cr_brier
+
+        kernel_loss = p_cr_pred.sum() * 0.0
+        if cellrank2_kernel_weight > 0.0:
+            kernel_targets = t_batch.cellrank2_fate_targets()
+            if kernel_targets is not None:
+                kernel_fates, kernel_valid = kernel_targets
+                if bool(kernel_valid.any()):
+                    kernel_loss = (vf_out.pred_next_cr_fates[kernel_valid] - kernel_fates[kernel_valid]).square().sum(dim=-1).mean()
 
         # 4. Pushed-forward PAS simplex KL + canonical APA trajectory shift fidelity (masked!)
         idx_g = t_batch.src_batch.pas_to_gene_idx.to(dev)
@@ -1068,6 +1135,7 @@ class MammaryLongitudinalVectorField(nn.Module):
             ot_state_weight * ot_bary_loss
             + sinkhorn_weight * sinkhorn_loss
             + cr2_fate_weight * cr_loss
+            + cellrank2_kernel_weight * kernel_loss
             + pas_kl_weight * pas_kl_loss
             + apa_shift_weight * apa_shift_loss
             + abundance_weight * expr_shift_loss
@@ -1078,6 +1146,7 @@ class MammaryLongitudinalVectorField(nn.Module):
             "ot_bary": float(ot_bary_loss.detach().cpu().item()),
             "sinkhorn_w2": float(sinkhorn_loss.detach().cpu().item()),
             "cr2_fate": float(cr_loss.detach().cpu().item()),
+            "cellrank2_kernel": float(kernel_loss.detach().cpu().item()),
             "pas_kl": float(pas_kl_loss.detach().cpu().item()),
             "apa_shift": float(apa_shift_loss.detach().cpu().item()),
             "expr_shift": float(expr_shift_loss.detach().cpu().item()),

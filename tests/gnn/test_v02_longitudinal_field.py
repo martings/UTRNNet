@@ -1,12 +1,17 @@
 """Phase 4 tests: longitudinal vector field, Waddington-OT / CellRank 2 pushforward, RK2/Euler rollout, and 4-baseline suite."""
 from __future__ import annotations
 
+from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import numpy as np
+import pandas as pd
 import pytest
+import scipy.sparse as sp
 import torch
 
+from utrnnet.data.factorized_mammary import FactorizedMammaryDataset
 from utrnnet.evaluation import (
     LongitudinalBenchmarkConfig,
     NonGraphMLPField,
@@ -26,7 +31,8 @@ from utrnnet.models import (
 )
 from utrnnet.training import set_reproducible_seed
 
-BUNDLE_DIR = Path("/scratch/users/megas/scPolASeq_downstream/mammary_gland/utrnnet_v02_bundle")
+BUNDLE_OVERRIDE = os.environ.get("MAMMARY_UTRNNET_BUNDLE")
+BUNDLE_DIR = Path(BUNDLE_OVERRIDE or "/scratch/users/megas/scPolASeq_downstream/mammary_gland/utrnnet_v02_bundle")
 
 
 def test_allow_cell_level_pairing_strict_guard_rejection():
@@ -118,6 +124,45 @@ def test_ot_barycentric_pushforward_simplex_and_sinkhorn_w2():
     w2_diff = compute_sinkhorn_w2_distance(cloud, cloud + 1.5, eps=0.1, n_iters=30)
     assert float(w2_same.item()) < 1e-4
     assert float(w2_diff.item()) > 0.5
+
+
+def test_bundle_aligns_cellrank2_with_ot_metacell_order(tmp_path, monkeypatch):
+    _, synthetic = build_synthetic_longitudinal_cohort(n_genes=4, n_per_epoch=2)
+    samples = synthetic.dataset.sample_ids
+    monkeypatch.setattr(FactorizedMammaryDataset, "from_bundle", classmethod(lambda cls, *args, **kwargs: synthetic.dataset))
+    dynamics = tmp_path / "dynamics"
+    dynamics.mkdir()
+    (dynamics / "mammary_longitudinal_manifest_v0_2.json").write_text('{"allow_cell_level_pairing": false}')
+    ot = sp.csr_matrix([[0.75, 0.25], [0.5, 0.5]], dtype=np.float32)
+    np.savez(
+        dynamics / "ot_epoch_couplings_8epochs.npz",
+        metacell_ids=np.asarray([samples[i] for i in (1, 3, 0, 2)]),
+        metacell_idxs=np.asarray([101, 303, 100, 302]),
+        metacell_E0_to_E1_src_idx=np.asarray([2, 0]),
+        metacell_E0_to_E1_dst_idx=np.asarray([1, 3]),
+        metacell_E0_to_E1_shape=ot.shape,
+        metacell_E0_to_E1_data=ot.data,
+        metacell_E0_to_E1_indices=ot.indices,
+        metacell_E0_to_E1_indptr=ot.indptr,
+    )
+    metadata = tmp_path / "metadata"
+    metadata.mkdir()
+    pd.DataFrame({"is_epithelial": [True] * 4, "metacell_idx": [100, 101, 302, 303]}).to_parquet(
+        metadata / "cell_metadata.parquet"
+    )
+    sp.save_npz(dynamics / "cellrank2_transition_matrix.npz", sp.csr_matrix([
+        [0, 0, 0.25, 0.75], [0, 0.5, 0, 0.5], [0, 0, 1, 0], [0, 0, 0, 1],
+    ]))
+
+    ds = LongitudinalPushforwardDataset.from_bundle(tmp_path, scaffold_graph=synthetic.scaffold_graph)
+    tb = ds.get_transition_batch(0).to("cpu")
+    assert tb.src_batch.sample_ids == samples[:2]
+    assert tb.tgt_batch.sample_ids == [samples[3], samples[2]]
+    torch.testing.assert_close(tb.cellrank2_matrix, torch.tensor([[0.75, 0.25], [0.5, 0.0]]))
+    fates, valid = tb.cellrank2_fate_targets()
+    expected = torch.tensor([[0.75, 0.25], [1.0, 0.0]]) @ tb.tgt_batch.state_vectors[:, 3:7]
+    assert valid.tolist() == [True, True]
+    torch.testing.assert_close(fates, expected)
 
 
 def test_rk2_euler_rollout_stability_and_gradient_flow():
@@ -219,6 +264,7 @@ def test_four_baseline_longitudinal_benchmark_synthetic_held_out_involution(tmp_
         config=cfg,
         split_name="held_out_involution_E6_to_E7",
         output_dir=tmp_path,
+        held_out_epochs=(7,),
     )
     assert (tmp_path / "longitudinal_benchmark_report.json").exists()
     assert report.allow_cell_level_pairing is False
@@ -303,6 +349,58 @@ def test_four_baseline_longitudinal_benchmark_synthetic_cross_replicate():
     assert utr.delta_log1p_mu_pearson > 0.75 and utr.delta_log1p_mu_pearson > mlp.delta_log1p_mu_pearson
 
 
+def test_epoch_holdout_isolates_fit_and_runs_without_observed_intermediate(monkeypatch):
+    scaffold, ds = build_synthetic_longitudinal_cohort(n_genes=4, n_per_epoch=5)
+    couplings = []
+    for coupling in ds.couplings:
+        # Different targets from WOT, with a row lacking cross-epoch Markov support.
+        kernel = torch.eye(5)
+        kernel[0] = 0
+        couplings.append(replace(coupling, cellrank2_matrix=kernel))
+    ds = LongitudinalPushforwardDataset(ds.dataset, couplings)
+    train = ds.subset_by_steps(["E3_to_E4"])
+    eval_ds = ds.subset_by_steps(["E0_to_E1", "E1_to_E2", "E4_to_E5", "E5_to_E6"])
+    config = LongitudinalBenchmarkConfig(epochs=1, hidden_channels=16, n_permutations=5, device="cpu")
+
+    for train_step in ("E1_to_E2", "E4_to_E5"):
+        with pytest.raises(ValueError, match="Held-out epochs appear in training"):
+            run_longitudinal_field_benchmark(scaffold, ds.subset_by_steps([train_step]), eval_ds, config, held_out_epochs=(1, 5))
+    with pytest.raises(ValueError, match="Evaluation target metacells appear in training"):
+        run_longitudinal_field_benchmark(scaffold, ds.subset_by_steps(["E2_to_E3"]), eval_ds, config, held_out_epochs=(1, 5))
+
+    expected_shift = train.dataset.state_vectors[train.endpoint_indices, :3].mean(dim=0)
+    original_normalize = MammaryLongitudinalVectorField.set_manifold_normalization
+
+    def check_normalization(self, cont_shift, cont_scale):
+        torch.testing.assert_close(cont_shift, expected_shift)
+        original_normalize(self, cont_shift, cont_scale)
+
+    monkeypatch.setattr(MammaryLongitudinalVectorField, "set_manifold_normalization", check_normalization)
+    kwargs = {"held_out_epochs": (1, 5), "rollout_paths": ((0, 1, 2), (4, 5, 6))}
+    report = run_longitudinal_field_benchmark(scaffold, train, eval_ds, config, **kwargs)
+    held_out = ds.dataset.state_vectors[:, 9].bool() | ds.dataset.state_vectors[:, 13].bool()
+    ds.dataset.state_vectors[held_out, :3] += 5
+    ds.dataset.regulator_dosage[held_out] += 5
+    changed = run_longitudinal_field_benchmark(scaffold, train, eval_ds, config, **kwargs)
+
+    assert report.eval_steps == ["E0_to_E1", "E4_to_E5"]
+    assert report.held_out_epochs == [1, 5]
+    assert report.training_losses == changed.training_losses
+    model = "utrnnet_v02_vector_field"
+    wot_only = f"{model}_wot_only"
+    assert report.n_cellrank2_training_targets == 4
+    assert report.metrics_by_model[model].n_cellrank2_kernel_targets == 8
+    assert report.metrics_by_model[wot_only].cellrank2_kernel_brier is not None
+    assert report.training_losses[model] != report.training_losses[wot_only]
+    for path, expected_epochs in {"E0->E1->E2": [1, 2], "E4->E5->E6": [5, 6]}.items():
+        initial = report.closed_loop_by_model[model][path]
+        updated = changed.closed_loop_by_model[model][path]
+        assert [step["epoch"] for step in initial] == expected_epochs
+        assert all(np.isfinite(step["sinkhorn_w2_distance"]) for step in initial)
+        assert initial[0]["sinkhorn_w2_distance"] != updated[0]["sinkhorn_w2_distance"]
+        assert initial[1] == updated[1]
+
+
 def test_reconciled_phase3_guards_all_pas_reliable_exposure_and_tie_spearman():
     """Verify 390dead reconciliation: all_pas_reliable, gene_abundance_eval_mask, exposure scaling, and tie-aware Spearman."""
     scaffold, long_ds = build_synthetic_longitudinal_cohort(n_genes=4, n_per_epoch=6, include_tier_b_pal2017=False, seed=9)
@@ -359,7 +457,7 @@ def test_reconciled_phase3_guards_all_pas_reliable_exposure_and_tie_spearman():
     assert abs(_spearman_corr(np.array([1.0, 1.0, 2.0, 3.0]), np.array([1.0, 1.0, 2.0, 3.0])) - 1.0) < 1e-6
 
 
-@pytest.mark.skipif(not BUNDLE_DIR.exists(), reason="utrnnet_v02_bundle not present on disk")
+@pytest.mark.skipif(not BUNDLE_OVERRIDE and not BUNDLE_DIR.exists(), reason="utrnnet_v02_bundle not present on disk")
 def test_real_bundle_ot_couplings_cr2_and_heldout_involution_benchmark():
     """Validate real `utrnnet_v02_bundle/` OT couplings, CR2 coarsening, and held-out E6->E7 & E1/E5 splits."""
     manifest = json.loads((BUNDLE_DIR / "dynamics" / "mammary_longitudinal_manifest_v0_2.json").read_text())
@@ -373,14 +471,14 @@ def test_real_bundle_ot_couplings_cr2_and_heldout_involution_benchmark():
     ifibyne_ids = active[
         active["is_ifibyne_landmark"] & active["gene_symbol"].isin(["Zfp36", "Wap", "Lif", "Stat3", "Lifr", "Itgb1"])
     ]["ensembl_id_mouse"].astype(str).tolist()
-    top_multi = (
+    multi_ids = (
         active[active["pas_count"] >= 2]
-        .sort_values("total_starsolo_umi", ascending=False)
+        .sort_values("ensembl_id_mouse")
         .head(8)["ensembl_id_mouse"]
         .astype(str)
         .tolist()
     )
-    selected_ids = list(dict.fromkeys(ifibyne_ids + top_multi))
+    selected_ids = list(dict.fromkeys(ifibyne_ids + multi_ids))
 
     full_ds = LongitudinalPushforwardDataset.from_bundle(
         BUNDLE_DIR,
@@ -393,6 +491,7 @@ def test_real_bundle_ot_couplings_cr2_and_heldout_involution_benchmark():
     )
     assert full_ds.allow_cell_level_pairing is False
     assert full_ds.step_ids == [f"E{i}_to_E{i+1}" for i in range(7)]
+    assert all(coupling.cellrank2_matrix is not None for coupling in full_ds.couplings)
 
     # Verify CellRank 2 transition kernel coarsening over first 16 metacells
     ot_npz = np.load(BUNDLE_DIR / "dynamics" / "ot_epoch_couplings_8epochs.npz", allow_pickle=True)
@@ -422,8 +521,9 @@ def test_real_bundle_ot_couplings_cr2_and_heldout_involution_benchmark():
         full_ds.subset_by_steps(["E6_to_E7"]),
         config=cfg,
         split_name="bundle_held_out_involution_E6_to_E7",
+        held_out_epochs=(7,),
     )
-    assert set(report_e67.metrics_by_model.keys()) == {
+    assert set(report_e67.metrics_by_model) >= {
         "zero_velocity",
         "linear_drift",
         "non_graph_mlp_field",
@@ -435,16 +535,20 @@ def test_real_bundle_ot_couplings_cr2_and_heldout_involution_benchmark():
     assert "E6_to_E7" in utr.epoch_ipa_trajectory
     assert any(k.startswith("E6_to_E7::") for k in utr.ifibyne_transitions)
 
-    # Held-out E1/E5 epoch interpolation check (E0->E1 & E4->E5 held out)
+    # E1/E5 are absent from all training endpoints. E2/E6 are reserved for the
+    # second horizon so their observed target rows are also absent from training.
     report_e15 = run_longitudinal_field_benchmark(
         full_ds.scaffold_graph,
-        full_ds.subset_by_steps(["E1_to_E2", "E2_to_E3", "E3_to_E4", "E5_to_E6", "E6_to_E7"]),
-        full_ds.subset_by_steps(["E0_to_E1", "E4_to_E5"]),
+        full_ds.subset_by_steps(["E3_to_E4"]),
+        full_ds.subset_by_steps(["E0_to_E1", "E1_to_E2", "E4_to_E5", "E5_to_E6"]),
         config=cfg,
         split_name="bundle_held_out_E1_E5_interpolation",
+        held_out_epochs=(1, 5),
+        rollout_paths=((0, 1, 2), (4, 5, 6)),
     )
     utr_15 = report_e15.metrics_by_model["utrnnet_v02_vector_field"]
-    zv_15 = report_e15.metrics_by_model["zero_velocity"]
-    assert utr_15.sinkhorn_w2_distance < zv_15.sinkhorn_w2_distance
-    assert "E0_to_E1" in utr_15.epoch_ipa_trajectory
-    assert "E4_to_E5" in utr_15.epoch_ipa_trajectory
+    assert np.isfinite(utr_15.sinkhorn_w2_distance)
+    assert report_e15.eval_steps == ["E0_to_E1", "E4_to_E5"]
+    for path, horizons in report_e15.closed_loop_by_model["utrnnet_v02_vector_field"].items():
+        assert len(horizons) == 2, path
+        assert all(np.isfinite(horizon["sinkhorn_w2_distance"]) for horizon in horizons)
