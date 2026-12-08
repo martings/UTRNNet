@@ -10,7 +10,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch_geometric.data import HeteroData
-from torch_geometric.utils import softmax as pyg_softmax
 
 from utrnnet.data.factorized_mammary import N_EPOCHS, STATE_DIM, FactorizedMammaryBatch
 from utrnnet.evaluation.v02_baselines import NonGraphMLPBaseline, _pearson_corr, _spearman_corr
@@ -24,7 +23,10 @@ from utrnnet.models.longitudinal_field import (
     assert_no_cell_level_pairing,
     compute_sinkhorn_w2_distance,
 )
-from utrnnet.models.simplex_field import derive_apa_metrics_from_simplex_torch
+from utrnnet.models.simplex_field import (
+    compute_masked_simplex_with_concentration,
+    derive_apa_metrics_from_simplex_torch,
+)
 from utrnnet.training.trainer import resolve_device, set_reproducible_seed
 
 CANONICAL_IFIBYNE_LANDMARKS: tuple[str, ...] = (
@@ -193,10 +195,17 @@ class ZeroVelocityBaseline:
         y_pas = ds.pas_counts[idx_t].cpu().to(torch.float32)
         m_pas = ds.pas_reliable_mask[idx_t].cpu().to(torch.bool)
         g_mask = ds.gene_eval_mask[idx_t].cpu().to(torch.bool)
+        g_abund = ds.gene_abundance_eval_mask[idx_t].cpu().to(torch.bool)
         idx_g = ds.pas_to_gene_idx.cpu().to(torch.long)
         n_genes = ds.gene_log1p_cp10k.shape[1]
 
-        active = m_pas & g_mask[:, idx_g]
+        n_tot_g = torch.zeros((len(idx_t), n_genes), dtype=torch.float32)
+        n_rel_g = torch.zeros((len(idx_t), n_genes), dtype=torch.float32)
+        n_tot_g.index_add_(1, idx_g, torch.ones_like(y_pas))
+        n_rel_g.index_add_(1, idx_g, m_pas.to(torch.float32))
+        all_pas_reliable = (n_tot_g > 0.0) & (n_rel_g == n_tot_g)
+
+        active = m_pas & all_pas_reliable[:, idx_g] & g_mask[:, idx_g]
         y_sum = torch.where(active, y_pas.clamp(min=0.0), torch.zeros_like(y_pas)).sum(dim=0)
         g_sum = torch.zeros((n_genes,), dtype=torch.float32)
         g_sum.index_add_(0, idx_g, y_sum)
@@ -205,8 +214,8 @@ class ZeroVelocityBaseline:
         unif = 1.0 / k_per_gene[idx_g].clamp(min=1.0)
         self.mean_pas_probs = torch.where(g_sum[idx_g] > 0.0, y_sum / g_sum[idx_g].clamp(min=1.0), unif)
 
-        g_cnt = g_mask.to(torch.float32).sum(dim=0)
-        g_expr = (ds.gene_log1p_cp10k[idx_t].cpu() * g_mask.to(torch.float32)).sum(dim=0)
+        g_cnt = g_abund.to(torch.float32).sum(dim=0)
+        g_expr = (ds.gene_log1p_cp10k[idx_t].cpu() * g_abund.to(torch.float32)).sum(dim=0)
         global_m = float(g_expr.sum() / g_cnt.sum().clamp(min=1.0))
         self.mean_log1p_mu = torch.where(g_cnt > 0.0, g_expr / g_cnt.clamp(min=1.0), torch.full((n_genes,), global_m))
         return self
@@ -297,7 +306,7 @@ class LinearDriftBaseline:
 
         feats, d_states, d_regs = [], [], []
         src_logits_list, d_logits_list = [], []
-        src_mu_list, d_mu_list = [], []
+        src_mu_list, d_mu_list, abund_mask_list = [], [], []
         idx_g = train_ds.dataset.pas_to_gene_idx.cpu().to(torch.long)
         n_genes = train_ds.dataset.gene_log1p_cp10k.shape[1]
         n_pas = len(idx_g)
@@ -324,6 +333,7 @@ class LinearDriftBaseline:
             d_logits_list.append(l_next - l_src)
             src_mu_list.append(tb.src_batch.gene_log1p_cp10k.cpu().to(torch.float32))
             d_mu_list.append(tgt["delta_log1p_mu_push"].cpu().to(torch.float32))
+            abund_mask_list.append(tgt["valid_gene_mask"].cpu())
 
         x = torch.cat(feats, dim=0)
         self.x_mean = x.mean(dim=0, keepdim=True)
@@ -335,8 +345,22 @@ class LinearDriftBaseline:
         self.w_reg = self._solve_ridge(x_aug, torch.cat(d_regs, dim=0))
         self.w_pas_src = self._solve_ridge(x_aug, torch.cat(src_logits_list, dim=0))
         self.w_pas_delta = self._solve_ridge(x_aug, torch.cat(d_logits_list, dim=0))
-        self.w_mu_src = self._solve_ridge(x_aug, torch.cat(src_mu_list, dim=0))
-        self.w_mu_delta = self._solve_ridge(x_aug, torch.cat(d_mu_list, dim=0))
+
+        # Per-gene Ridge on abundance respecting gene_abundance_eval_mask (zero overlap leakage)
+        src_mu_cat = torch.cat(src_mu_list, dim=0)
+        d_mu_cat = torch.cat(d_mu_list, dim=0)
+        abund_cat = torch.cat(abund_mask_list, dim=0)
+        d_aug = x_aug.shape[1]
+        w_mu_src = torch.zeros((d_aug, n_genes), dtype=torch.float32)
+        w_mu_delta = torch.zeros((d_aug, n_genes), dtype=torch.float32)
+        for g_i in range(n_genes):
+            rows = abund_cat[:, g_i]
+            if int(rows.sum()) < 2:
+                continue
+            w_mu_src[:, g_i] = self._solve_ridge(x_aug[rows], src_mu_cat[rows, g_i])
+            w_mu_delta[:, g_i] = self._solve_ridge(x_aug[rows], d_mu_cat[rows, g_i])
+        self.w_mu_src = w_mu_src
+        self.w_mu_delta = w_mu_delta
         return self
 
     @torch.no_grad()
@@ -366,8 +390,13 @@ class LinearDriftBaseline:
         d_mu = x_aug @ self.w_mu_delta
         mu_next = (mu_src + d_mu).clamp(min=0.0)
 
-        p_src = pyg_softmax(l_src.transpose(0, 1), idx_g, num_nodes=n_genes, dim=0).transpose(0, 1)
-        p_next = pyg_softmax((l_src + d_l).transpose(0, 1), idx_g, num_nodes=n_genes, dim=0).transpose(0, 1)
+        total_conc = torch.full((bsz, n_genes), 15.0, dtype=torch.float32)
+        _, p_src = compute_masked_simplex_with_concentration(
+            l_src, total_conc, idx_g, src_b.pas_reliable_mask.cpu(), min_concentration=0.05
+        )
+        _, p_next = compute_masked_simplex_with_concentration(
+            l_src + d_l, total_conc, idx_g, None, min_concentration=0.05
+        )
 
         next_s = src_b.state_vectors.cpu().clone()
         next_s[:, :7] = next_s[:, :7] + d_s
@@ -472,7 +501,9 @@ class NonGraphMLPField(nn.Module):
         bsz = src_b.batch_size
         n_genes = src_b.gene_log1p_cp10k.shape[1]
 
-        _, _, src_probs, src_mu = self.decoder(scaffold, src_b)
+        _, _, src_probs, src_mu_raw = self.decoder(scaffold, src_b)
+        exposure = (src_b.total_umi_per_sample.to(dev).view(bsz, 1) / 1e4).clamp(min=1e-6)
+        src_mu = torch.log1p((torch.expm1(src_mu_raw.clamp(max=15.0)) / exposure).clamp(min=0.0))
 
         cont = (src_b.state_vectors[:, :3] - self.cont_shift) / self.cont_scale
         f0 = src_b.state_vectors[:, CR2_FATE_SLICE].clamp(min=1e-4)
@@ -516,10 +547,11 @@ class NonGraphMLPField(nn.Module):
             state_vectors=next_s,
             regulator_dosage=next_r,
             pas_counts=src_b.pas_counts,
-            pas_reliable_mask=src_b.pas_reliable_mask,
+            pas_reliable_mask=torch.ones_like(src_b.pas_reliable_mask),
             gene_counts=src_b.gene_counts,
             gene_log1p_cp10k=src_b.gene_log1p_cp10k,
             gene_eval_mask=src_b.gene_eval_mask,
+            gene_abundance_eval_mask=src_b.gene_abundance_eval_mask,
             pas_to_gene_idx=src_b.pas_to_gene_idx,
             pas_relative_pos=src_b.pas_relative_pos,
             pas_rank_pos=src_b.pas_rank_pos,
@@ -527,7 +559,8 @@ class NonGraphMLPField(nn.Module):
             total_umi_per_sample=src_b.total_umi_per_sample,
             scaffold_graph=src_b.scaffold_graph,
         )
-        _, _, next_probs, next_mu = self.decoder(scaffold, next_b)
+        _, _, next_probs, next_mu_raw = self.decoder(scaffold, next_b)
+        next_mu = torch.log1p((torch.expm1(next_mu_raw.clamp(max=15.0)) / exposure).clamp(min=0.0))
 
         apa_src = derive_apa_metrics_from_simplex_torch(
             src_probs, src_b.pas_to_gene_idx, src_b.pas_rank_pos, src_b.pas_relative_pos, src_b.pas_site_class, n_genes=n_genes
@@ -566,6 +599,7 @@ class UTRNNetV02VectorField(nn.Module):
         integrator: IntegratorType = "rk2",
         n_substeps: int = 2,
         scaffold_graph: HeteroData | None = None,
+        edge_chunk_size: int = 16384,
         allow_cell_level_pairing: bool = False,
     ) -> None:
         super().__init__()
@@ -579,6 +613,7 @@ class UTRNNetV02VectorField(nn.Module):
             integrator=integrator,
             n_substeps=n_substeps,
             scaffold_graph=scaffold_graph,
+            edge_chunk_size=edge_chunk_size,
             allow_cell_level_pairing=False,
         )
 
@@ -594,6 +629,8 @@ class UTRNNetV02VectorField(nn.Module):
             sb.pas_site_class,
             source_epoch_idx=t_batch.source_epoch_idx,
             target_epoch_idx=t_batch.target_epoch_idx,
+            pas_reliable_mask=sb.pas_reliable_mask,
+            total_umi_per_sample=sb.total_umi_per_sample,
         )
 
     @torch.no_grad()
@@ -609,8 +646,8 @@ class UTRNNetV02VectorField(nn.Module):
             pred_next_cr_fates=out.pred_next_cr_fates,
             src_pas_probs=out.src_output.pas_probs,
             next_pas_probs=out.next_output.pas_probs,
-            src_log1p_mu=out.src_output.log1p_mu_gene,
-            next_log1p_mu=out.next_output.log1p_mu_gene,
+            src_log1p_mu=out.src_output.log1p_mu_cp10k,
+            next_log1p_mu=out.next_output.log1p_mu_cp10k,
             src_apa_metrics=out.src_output.apa_metrics,
             next_apa_metrics=out.next_output.apa_metrics,
         )

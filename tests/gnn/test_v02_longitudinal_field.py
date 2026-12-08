@@ -13,6 +13,7 @@ from utrnnet.evaluation import (
     UTRNNetV02VectorField,
     run_longitudinal_field_benchmark,
 )
+from utrnnet.evaluation.v02_baselines import _spearman_corr
 from utrnnet.models import (
     LONGITUDINAL_FIELD_EPISTEMIC_BOUNDARY,
     EpochTransportCoupling,
@@ -146,6 +147,8 @@ def test_rk2_euler_rollout_stability_and_gradient_flow():
             sb.pas_site_class,
             source_epoch_idx=tb.source_epoch_idx,
             target_epoch_idx=tb.target_epoch_idx,
+            pas_reliable_mask=sb.pas_reliable_mask,
+            total_umi_per_sample=sb.total_umi_per_sample,
         )
         assert torch.all(torch.isfinite(out.pred_next_state))
         assert torch.all(out.pred_next_state[:, 0] >= 0.0) and torch.all(out.pred_next_state[:, 0] <= 1.0)
@@ -298,6 +301,62 @@ def test_four_baseline_longitudinal_benchmark_synthetic_cross_replicate():
     assert utr.delta_si_pearson > 0.75
     assert utr.delta_ipa_pearson > 0.60 and utr.delta_ipa_pearson > mlp.delta_ipa_pearson
     assert utr.delta_log1p_mu_pearson > 0.75 and utr.delta_log1p_mu_pearson > mlp.delta_log1p_mu_pearson
+
+
+def test_reconciled_phase3_guards_all_pas_reliable_exposure_and_tie_spearman():
+    """Verify 390dead reconciliation: all_pas_reliable, gene_abundance_eval_mask, exposure scaling, and tie-aware Spearman."""
+    scaffold, long_ds = build_synthetic_longitudinal_cohort(n_genes=4, n_per_epoch=6, include_tier_b_pal2017=False, seed=9)
+    tb = long_ds.get_transition_batch(0)
+
+    # 1. Partial PAS masking on target gene 0 must exclude gene 0 via all_pas_reliable
+    tb.tgt_batch.pas_reliable_mask[:, 0] = False  # 1 of 3 PAS unreliable for gene 0
+    # 2. Regulator/target overlap masking on gene 1 via gene_abundance_eval_mask
+    tb.src_batch.gene_abundance_eval_mask[:, 1] = False
+    tgts = tb.compute_pushforward_targets(min_gene_umi=1.0)
+    assert not bool(tgts["valid_apa_tgt_mask"][:, 0].any())
+    assert not bool(tgts["valid_delta_apa_mask"][:, 0].any())
+    assert bool(tgts["valid_delta_apa_mask"][:, 2].all())
+    assert not bool(tgts["valid_gene_mask"][:, 1].any())
+    assert bool(tgts["valid_gene_mask"][:, 2].all())
+
+    # 3. Exposure scaling: log1p_mu_cp10k stays invariant while log1p_mu_gene scales with total_umi_per_sample
+    set_reproducible_seed(9)
+    vf = MammaryLongitudinalVectorField(hidden_channels=32, scaffold_graph=scaffold)
+    vf.eval()
+    sb = tb.src_batch
+    with torch.no_grad():
+        out_10k = vf(
+            scaffold,
+            sb.state_vectors,
+            sb.regulator_dosage,
+            sb.pas_to_gene_idx,
+            sb.pas_relative_pos,
+            sb.pas_rank_pos,
+            sb.pas_site_class,
+            source_epoch_idx=0,
+            target_epoch_idx=1,
+            pas_reliable_mask=sb.pas_reliable_mask,
+            total_umi_per_sample=torch.full_like(sb.total_umi_per_sample, 10000.0),
+        )
+        out_40k = vf(
+            scaffold,
+            sb.state_vectors,
+            sb.regulator_dosage,
+            sb.pas_to_gene_idx,
+            sb.pas_relative_pos,
+            sb.pas_rank_pos,
+            sb.pas_site_class,
+            source_epoch_idx=0,
+            target_epoch_idx=1,
+            pas_reliable_mask=sb.pas_reliable_mask,
+            total_umi_per_sample=torch.full_like(sb.total_umi_per_sample, 40000.0),
+        )
+    assert torch.allclose(out_10k.src_output.log1p_mu_cp10k, out_40k.src_output.log1p_mu_cp10k, atol=1e-5)
+    assert torch.all(out_40k.src_output.mu_gene > out_10k.src_output.mu_gene)
+
+    # 4. Tie-aware Spearman correlation
+    assert _spearman_corr(np.array([1.0, 1.0, 1.0]), np.array([1.0, 2.0, 3.0])) == 0.0
+    assert abs(_spearman_corr(np.array([1.0, 1.0, 2.0, 3.0]), np.array([1.0, 1.0, 2.0, 3.0])) - 1.0) < 1e-6
 
 
 @pytest.mark.skipif(not BUNDLE_DIR.exists(), reason="utrnnet_v02_bundle not present on disk")

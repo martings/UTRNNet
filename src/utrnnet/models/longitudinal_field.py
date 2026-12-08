@@ -219,15 +219,23 @@ class LongitudinalTransitionBatch:
 
         reg_push = (T @ tgt_r).clamp(min=0.0)
 
-        # Gene abundance pushforward masked by target gene_eval_mask
+        # Gene abundance pushforward masked by target gene_abundance_eval_mask (excludes overlapping regulators)
         tgt_expr = self.tgt_batch.gene_log1p_cp10k.to(dev, dtype=dt)
-        tgt_gmask = self.tgt_batch.gene_eval_mask.to(dev, dtype=dt)
-        src_gmask = self.src_batch.gene_eval_mask.to(dev, dtype=torch.bool)
+        tgt_gmask = (
+            self.tgt_batch.gene_abundance_eval_mask
+            if self.tgt_batch.gene_abundance_eval_mask is not None
+            else self.tgt_batch.gene_eval_mask
+        ).to(dev, dtype=dt)
+        src_gmask = (
+            self.src_batch.gene_abundance_eval_mask
+            if self.src_batch.gene_abundance_eval_mask is not None
+            else self.src_batch.gene_eval_mask
+        ).to(dev, dtype=torch.bool)
         expr_w = T @ tgt_gmask  # [N_src, N_genes]
         log1p_mu_push = (T @ (tgt_expr * tgt_gmask)) / expr_w.clamp(min=1e-6)
         valid_gene_mask = src_gmask & (expr_w > 1e-4)
 
-        # Reliable PAS simplex pushforward per gene
+        # Reliable PAS simplex pushforward per gene (requires COMPLETE PAS reliability)
         idx_g = self.tgt_batch.pas_to_gene_idx.to(dev, dtype=torch.long)
         r_pos = self.tgt_batch.pas_rank_pos.to(dev, dtype=dt)
         x_pos = self.tgt_batch.pas_relative_pos.to(dev, dtype=dt)
@@ -245,7 +253,8 @@ class LongitudinalTransitionBatch:
             Y_g.index_add_(1, idx_g, y_rel)
             n_rel_g.index_add_(1, idx_g, m_pas.to(dt))
             n_tot_g.index_add_(1, idx_g, torch.ones_like(y_pas))
-            valid_g = g_mask & (n_rel_g > 0.0) & (Y_g >= float(min_gene_umi)) & (n_tot_g >= 2.0)
+            all_pas_reliable = (n_tot_g > 0.0) & (n_rel_g == n_tot_g)
+            valid_g = g_mask & all_pas_reliable & (Y_g >= float(min_gene_umi)) & (n_tot_g >= 2.0)
             p_emp = torch.where(
                 m_pas & valid_g[:, idx_g],
                 y_rel / Y_g[:, idx_g].clamp(min=1.0),
@@ -662,6 +671,7 @@ class MammaryLongitudinalVectorField(nn.Module):
         integrator: IntegratorType = "rk2",
         n_substeps: int = 2,
         scaffold_graph: HeteroData | None = None,
+        edge_chunk_size: int = 16384,
         allow_cell_level_pairing: bool = False,
     ) -> None:
         super().__init__()
@@ -689,6 +699,7 @@ class MammaryLongitudinalVectorField(nn.Module):
                 dropout=dropout,
                 couple_utr_abundance=True,
                 scaffold_graph=scaffold_graph,
+                edge_chunk_size=edge_chunk_size,
             )
 
         self.velocity_net = CoupledStateRegulatorVelocity(
@@ -784,6 +795,8 @@ class MammaryLongitudinalVectorField(nn.Module):
         *,
         source_epoch_idx: int,
         target_epoch_idx: int,
+        pas_reliable_mask: torch.Tensor | None = None,
+        total_umi_per_sample: torch.Tensor | None = None,
         v_intrinsic: torch.Tensor | None = None,
     ) -> LongitudinalVectorFieldOutput:
         dev = src_state_vectors.device
@@ -801,6 +814,8 @@ class MammaryLongitudinalVectorField(nn.Module):
             pas_relative_pos,
             pas_rank_pos,
             pas_site_class,
+            pas_reliable_mask=pas_reliable_mask,
+            total_umi_per_sample=total_umi_per_sample,
             v_intrinsic=v_iv,
         )
 
@@ -820,6 +835,8 @@ class MammaryLongitudinalVectorField(nn.Module):
             pas_relative_pos,
             pas_rank_pos,
             pas_site_class,
+            pas_reliable_mask=None,
+            total_umi_per_sample=total_umi_per_sample,
             v_intrinsic=v_iv,
         )
 
@@ -838,7 +855,7 @@ class MammaryLongitudinalVectorField(nn.Module):
             delta_reg=pred_next_reg - src_regulator_dosage,
             delta_pas_logits=next_out.pas_logits - src_out.pas_logits,
             delta_pas_probs=next_out.pas_probs - src_out.pas_probs,
-            delta_log1p_mu=next_out.log1p_mu_gene - src_out.log1p_mu_gene,
+            delta_log1p_mu=next_out.log1p_mu_cp10k - src_out.log1p_mu_cp10k,
             delta_apa_metrics=delta_apa,
         )
 
@@ -856,6 +873,8 @@ class MammaryLongitudinalVectorField(nn.Module):
         epoch_sequence: Sequence[int] | None = None,
         start_epoch: int = 0,
         end_epoch: int = 7,
+        pas_reliable_mask: torch.Tensor | None = None,
+        total_umi_per_sample: torch.Tensor | None = None,
     ) -> LongitudinalRolloutResult:
         """Integrate multi-step discrete trajectory rollout across chronological epochs."""
         if epoch_sequence is None:
@@ -873,12 +892,21 @@ class MammaryLongitudinalVectorField(nn.Module):
         cur_r = init_regulator_dosage
 
         out0 = self.simplex_model(
-            scaffold, cur_s, cur_r, pas_to_gene_idx, pas_relative_pos, pas_rank_pos, pas_site_class, v_intrinsic=v_iv
+            scaffold,
+            cur_s,
+            cur_r,
+            pas_to_gene_idx,
+            pas_relative_pos,
+            pas_rank_pos,
+            pas_site_class,
+            pas_reliable_mask=pas_reliable_mask,
+            total_umi_per_sample=total_umi_per_sample,
+            v_intrinsic=v_iv,
         )
         states = [cur_s]
         regs = [cur_r]
         probs = [out0.pas_probs]
-        mus = [out0.log1p_mu_gene]
+        mus = [out0.log1p_mu_cp10k]
         apas = [out0.apa_metrics]
 
         for k in range(len(ep_seq) - 1):
@@ -886,12 +914,21 @@ class MammaryLongitudinalVectorField(nn.Module):
                 cur_s, cur_r, v_iv, src_epoch_idx=ep_seq[k], tgt_epoch_idx=ep_seq[k + 1]
             )
             out_k = self.simplex_model(
-                scaffold, cur_s, cur_r, pas_to_gene_idx, pas_relative_pos, pas_rank_pos, pas_site_class, v_intrinsic=v_iv
+                scaffold,
+                cur_s,
+                cur_r,
+                pas_to_gene_idx,
+                pas_relative_pos,
+                pas_rank_pos,
+                pas_site_class,
+                pas_reliable_mask=None,
+                total_umi_per_sample=total_umi_per_sample,
+                v_intrinsic=v_iv,
             )
             states.append(cur_s)
             regs.append(cur_r)
             probs.append(out_k.pas_probs)
-            mus.append(out_k.log1p_mu_gene)
+            mus.append(out_k.log1p_mu_cp10k)
             apas.append(out_k.apa_metrics)
 
         return LongitudinalRolloutResult(
@@ -991,11 +1028,11 @@ class MammaryLongitudinalVectorField(nn.Module):
         else:
             apa_shift_loss = vf_out.next_output.pas_probs.sum() * 0.0
 
-        # 5. Pushed-forward log1p_mu & Delta log1p_mu abundance loss
+        # 5. Pushed-forward depth-normalized CP10k log1p_mu & Delta log1p_mu abundance loss (masked by gene_abundance_eval_mask)
         valid_g = targets["valid_gene_mask"]
         if bool(valid_g.any()):
             mu_next_loss = F.huber_loss(
-                vf_out.next_output.log1p_mu_gene[valid_g],
+                vf_out.next_output.log1p_mu_cp10k[valid_g],
                 targets["log1p_mu_push"][valid_g],
                 delta=1.0,
             )
@@ -1006,24 +1043,26 @@ class MammaryLongitudinalVectorField(nn.Module):
             )
             expr_shift_loss = mu_next_loss + d_mu_loss
         else:
-            expr_shift_loss = vf_out.next_output.log1p_mu_gene.sum() * 0.0
+            expr_shift_loss = vf_out.next_output.log1p_mu_cp10k.sum() * 0.0
 
-        # 6. Source snapshot anchor loss
+        # 6. Source snapshot anchor loss (raw count exposure-scaled + gene_abundance_eval_mask)
         if src_anchor_weight > 0.0:
             src_loss, _ = self.simplex_model.compute_loss(
                 vf_out.src_output,
                 pas_counts=t_batch.src_batch.pas_counts,
-                gene_log1p_cp10k=t_batch.src_batch.gene_log1p_cp10k,
                 pas_to_gene_idx=idx_g,
+                gene_counts=t_batch.src_batch.gene_counts,
+                gene_log1p_cp10k=t_batch.src_batch.gene_log1p_cp10k,
                 pas_reliable_mask=t_batch.src_batch.pas_reliable_mask,
                 gene_eval_mask=t_batch.src_batch.gene_eval_mask,
+                gene_abundance_eval_mask=t_batch.src_batch.gene_abundance_eval_mask,
                 dm_weight=0.5,
                 jsd_weight=0.25,
                 abundance_weight=1.0,
                 isoform_weight=0.25,
             )
         else:
-            src_loss = vf_out.next_output.log1p_mu_gene.sum() * 0.0
+            src_loss = vf_out.next_output.log1p_mu_cp10k.sum() * 0.0
 
         total = (
             ot_state_weight * ot_bary_loss
@@ -1142,6 +1181,7 @@ def build_synthetic_longitudinal_cohort(
         gene_counts=torch.from_numpy(gene_counts),
         gene_log1p_cp10k=torch.from_numpy(np.log1p(gene_counts).astype(np.float32)),
         gene_eval_mask=torch.ones((n_total, n_genes), dtype=torch.bool),
+        gene_abundance_eval_mask=torch.ones((n_total, n_genes), dtype=torch.bool),
         pas_to_gene_idx=base_ds.pas_to_gene_idx.clone(),
         pas_relative_pos=base_ds.pas_relative_pos.clone(),
         pas_rank_pos=base_ds.pas_rank_pos.clone(),
