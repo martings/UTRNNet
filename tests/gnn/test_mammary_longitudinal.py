@@ -180,3 +180,71 @@ def test_resolve_multimodal_pas_tier() -> None:
     )
     assert mod_ipa == "SCAPTURE_DeepPASS_Intronic_IPA"
     assert factor_ipa == 0.88
+
+
+def test_mammary_v02_epochs_consensus_states_and_ot_validation():
+    from utrnnet.contracts import (
+        CANONICAL_MAMMARY_CONSENSUS_STATES_V02,
+        CANONICAL_MAMMARY_EPOCHS_V02,
+        MAMMARY_CONTRACT_V02_VERSION,
+        MammaryOTTransitionSpec,
+        MammaryV02StateRecord,
+        validate_mammary_v02_cohort,
+    )
+
+    assert MAMMARY_CONTRACT_V02_VERSION == "mammary-longitudinal/v0.2"
+    assert len(CANONICAL_MAMMARY_EPOCHS_V02) == 8
+    assert len(CANONICAL_MAMMARY_CONSENSUS_STATES_V02) == 17
+
+    records = [
+        MammaryV02StateRecord(
+            sample_cluster="E5_AlvLP",
+            sample_id="G_1",
+            cluster_id="c1",
+            study_id="Bach_2017",
+            epoch_label="E5_Gestation_14.5dpc",
+            consensus_state="Alveolar_Luminal_Progenitor",
+            empirical_lineage="Alveolar Secretory (Lactating)",
+            n_cells=120,
+            mean_total_umi=2500.0,
+        ),
+        MammaryV02StateRecord(
+            sample_cluster="E6_AlvSec",
+            sample_id="L_1",
+            cluster_id="c2",
+            study_id="Bach_2017",
+            epoch_label="E6_Lactation_6dpp",
+            consensus_state="Alveolar_Secretory_Csn2",
+            empirical_lineage="Alveolar Secretory (Lactating)",
+            n_cells=200,
+            mean_total_umi=4100.0,
+        ),
+    ]
+    ot_tr = MammaryOTTransitionSpec(
+        transition_id="ot_e5_e6",
+        source_epoch="E5_Gestation_14.5dpc",
+        target_epoch="E6_Lactation_6dpp",
+        lineage_branch="Alveolar Secretory (Lactating)",
+        source_states=("Alveolar_Luminal_Progenitor",),
+        target_states=("Alveolar_Secretory_Csn2",),
+        transport_mass=0.89,
+    )
+    rep = validate_mammary_v02_cohort(records, [ot_tr])
+    assert rep.passed is True
+    assert rep.contract_version == "mammary-longitudinal/v0.2"
+    assert rep.n_transitions_valid == 1
+
+    bad_pairing = replace(ot_tr, allow_cell_level_pairing=True)
+    assert validate_mammary_v02_cohort(records, [bad_pairing]).passed is False
+
+    bad_reversal = replace(
+        ot_tr,
+        source_epoch="E6_Lactation_6dpp",
+        target_epoch="E5_Gestation_14.5dpc",
+    )
+    assert validate_mammary_v02_cohort(records, [bad_reversal]).passed is False
+
+    bad_lineage = replace(ot_tr, lineage_branch="Basal / Myoepithelial")
+    bad_lineage_rep = validate_mammary_v02_cohort(records, [bad_lineage])
+    assert bad_lineage_rep.passed is False
+    assert any("matching lineage" in err for err in bad_lineage_rep.errors)

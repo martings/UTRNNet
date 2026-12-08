@@ -282,6 +282,7 @@ def build_preassembled_regulatory_prior_graph(
             site_types.append("intronic_ipa")
 
         gene_pas_indices: list[int] = []
+        gene_bound_reg_indices: set[int] = set()
 
         for p_local_idx, stype in enumerate(site_types):
             curr_pas_idx = pas_global_idx
@@ -355,7 +356,7 @@ def build_preassembled_regulatory_prior_graph(
                     if sym_r in rbp_list
                 ] + [
                     (sym_r, "Splicing_3SS", 0.88)
-                    for sym_r in ["U2AF2", "PTBP1"]
+                    for sym_r in ["U2AF2", "PTBP1", "SRSF1", "SRSF2"]
                     if sym_r in rbp_list
                 ]
             elif "distal" in stype:
@@ -365,7 +366,7 @@ def build_preassembled_regulatory_prior_graph(
                     if sym_r in rbp_list and g_spec.get("are_enriched", True)
                 ] + [
                     (sym_r, "AUBP_destabilizing", 0.95)
-                    for sym_r in ["ZFP36", "ZFP36L1", "KHSRP", "HNRNPD"]
+                    for sym_r in ["ZFP36", "ZFP36L1", "KHSRP", "HNRNPD", "CNOT4"]
                     if sym_r in rbp_list and g_spec.get("are_enriched", True)
                 ] + [
                     (sym_r, "CPA_CFIm", 0.90)
@@ -406,9 +407,10 @@ def build_preassembled_regulatory_prior_graph(
 
                 # Edge: regulatory_region -> candidate_binding -> regulator & rev
                 reg_idx = rbp_list.index(reg_sym)
+                gene_bound_reg_indices.add(reg_idx)
                 # inferred_candidate edge schema: (sequence_or_cis_prior, accessibility, evidence_factor, interaction_score, is_complete_prediction)
-                # Binding evidence and intrinsic mechanism are represented separately.
-                cand_attr = [1.0, 0.85, EVIDENCE_TIER_FACTORS["motif_heuristic"], 0.0, 1.0]
+                # Binding evidence and intrinsic mechanism are represented separately; interaction_score is missing -> is_complete_prediction=0.0.
+                cand_attr = [1.0, 0.85, EVIDENCE_TIER_FACTORS["motif_heuristic"], 0.0, 0.0]
 
                 edge_dict[("regulatory_region", "candidate_binding", "regulator")].append((curr_reg_region_idx, reg_idx))
                 edge_attr_dict[("regulatory_region", "candidate_binding", "regulator")].append(cand_attr)
@@ -444,19 +446,20 @@ def build_preassembled_regulatory_prior_graph(
             edge_missing_dict[("gene", "rev_modulates_apa", "cpa_factor")].append([False, False, False, False, False])
             edge_tier_dict[("gene", "rev_modulates_apa", "cpa_factor")].append(EVIDENCE_TIER_TO_ID["curated_literature_and_correlation"])
 
-        # Regulator candidate regulation of gene
-        for r_sym in ["ELAVL1", "ZFP36", "NUDT21", "SNRNP70"]:
-            if r_sym in rbp_list:
-                r_idx = rbp_list.index(r_sym)
-                edge_dict[("regulator", "candidate_regulation", "gene")].append((r_idx, g_idx))
-                edge_attr_dict[("regulator", "candidate_regulation", "gene")].append([1.0, 1.0, 0.85, 0.5, 1.0])
-                edge_missing_dict[("regulator", "candidate_regulation", "gene")].append([False, False, False, False, False])
-                edge_tier_dict[("regulator", "candidate_regulation", "gene")].append(EVIDENCE_TIER_TO_ID["external_database"])
+        # Regulator candidate regulation of gene (preserves motif_heuristic provenance from candidate_binding)
+        cand_reg_attr = [1.0, 0.85, EVIDENCE_TIER_FACTORS["motif_heuristic"], 0.0, 0.0]
+        cand_reg_missing = [False, False, False, True, False]
+        cand_reg_tier = EVIDENCE_TIER_TO_ID["motif_heuristic"]
+        for r_idx in sorted(gene_bound_reg_indices):
+            edge_dict[("regulator", "candidate_regulation", "gene")].append((r_idx, g_idx))
+            edge_attr_dict[("regulator", "candidate_regulation", "gene")].append(cand_reg_attr)
+            edge_missing_dict[("regulator", "candidate_regulation", "gene")].append(cand_reg_missing)
+            edge_tier_dict[("regulator", "candidate_regulation", "gene")].append(cand_reg_tier)
 
-                edge_dict[("gene", "rev_candidate_regulation", "regulator")].append((g_idx, r_idx))
-                edge_attr_dict[("gene", "rev_candidate_regulation", "regulator")].append([1.0, 1.0, 0.85, 0.5, 1.0])
-                edge_missing_dict[("gene", "rev_candidate_regulation", "regulator")].append([False, False, False, False, False])
-                edge_tier_dict[("gene", "rev_candidate_regulation", "regulator")].append(EVIDENCE_TIER_TO_ID["external_database"])
+            edge_dict[("gene", "rev_candidate_regulation", "regulator")].append((g_idx, r_idx))
+            edge_attr_dict[("gene", "rev_candidate_regulation", "regulator")].append(cand_reg_attr)
+            edge_missing_dict[("gene", "rev_candidate_regulation", "regulator")].append(cand_reg_missing)
+            edge_tier_dict[("gene", "rev_candidate_regulation", "regulator")].append(cand_reg_tier)
 
     # Population expresses regulator
     for r_idx in range(n_regs):
