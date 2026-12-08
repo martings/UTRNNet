@@ -16,6 +16,7 @@ from utrnnet.evaluation.v02_baselines import NonGraphMLPBaseline, _pearson_corr,
 from utrnnet.models.longitudinal_field import (
     CR2_FATE_SLICE,
     EPOCH_ONEHOT_SLICE,
+    EpochTransportCoupling,
     IntegratorType,
     LongitudinalPushforwardDataset,
     LongitudinalTransitionBatch,
@@ -76,6 +77,8 @@ class LongitudinalEvalMetrics:
     cr2_fate_ece: float
     ifibyne_transitions: dict[str, dict[str, float]] = field(default_factory=dict)
     epoch_ipa_trajectory: dict[str, dict[str, float]] = field(default_factory=dict)
+    n_cellrank2_kernel_targets: int = 0
+    cellrank2_kernel_brier: float | None = None
 
 
 @dataclass
@@ -97,9 +100,12 @@ class LongitudinalBenchmarkConfig:
     n_permutations: int = 200
     device: str = "auto"
     allow_cell_level_pairing: bool = False
+    cellrank2_kernel_weight: float = 5.0
 
     def __post_init__(self) -> None:
         assert_no_cell_level_pairing(self.allow_cell_level_pairing, context="LongitudinalBenchmarkConfig")
+        if not np.isfinite(self.cellrank2_kernel_weight) or self.cellrank2_kernel_weight < 0:
+            raise ValueError("cellrank2_kernel_weight must be finite and non-negative.")
 
 
 @dataclass
@@ -114,6 +120,9 @@ class LongitudinalBenchmarkReport:
     eval_steps: list[str]
     metrics_by_model: dict[str, LongitudinalEvalMetrics]
     training_losses: dict[str, list[float]] = field(default_factory=dict)
+    held_out_epochs: list[int] = field(default_factory=list)
+    closed_loop_by_model: dict[str, dict[str, list[dict[str, float | int | None]]]] = field(default_factory=dict)
+    n_cellrank2_training_targets: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -125,6 +134,9 @@ class LongitudinalBenchmarkReport:
             "eval_steps": self.eval_steps,
             "metrics_by_model": {k: asdict(v) for k, v in self.metrics_by_model.items()},
             "training_losses": self.training_losses,
+            "held_out_epochs": self.held_out_epochs,
+            "closed_loop_by_model": self.closed_loop_by_model,
+            "n_cellrank2_training_targets": self.n_cellrank2_training_targets,
         }
 
 
@@ -185,12 +197,9 @@ class ZeroVelocityBaseline:
         assert_no_cell_level_pairing(train_ds.allow_cell_level_pairing, context="ZeroVelocityBaseline.fit")
         ds = train_ds.dataset
         # Restrict static mean strictly to metacells participating in training transitions
-        train_idx = sorted(
-            {int(i) for cp in train_ds.couplings for i in cp.source_indices.tolist() + cp.target_indices.tolist()}
-        )
-        if not train_idx:
-            train_idx = list(range(len(ds)))
-        idx_t = torch.tensor(train_idx, dtype=torch.long)
+        idx_t = train_ds.endpoint_indices
+        if not idx_t.numel():
+            raise ValueError("train_ds contains zero transitions to fit.")
 
         y_pas = ds.pas_counts[idx_t].cpu().to(torch.float32)
         m_pas = ds.pas_reliable_mask[idx_t].cpu().to(torch.bool)
@@ -747,6 +756,8 @@ def evaluate_longitudinal_predictions(
     n_permutations: int = 200,
     seed: int = 42,
     device: torch.device | str = "cpu",
+    feature_scale: torch.Tensor | None = None,
+    permutation_pool: torch.Tensor | None = None,
 ) -> LongitudinalEvalMetrics:
     """Evaluate a longitudinal predictor across held-out Waddington-OT transitions."""
     assert_no_cell_level_pairing(eval_ds.allow_cell_level_pairing, context="evaluate_longitudinal_predictions")
@@ -762,24 +773,29 @@ def evaluate_longitudinal_predictions(
     if not tracked_syms and gene_symbols:
         tracked_syms = gene_symbols[: min(4, len(gene_symbols))]
 
-    full_pool_raw = np.concatenate(
-        [eval_ds.dataset.state_vectors[:, :7].cpu().numpy(), eval_ds.dataset.regulator_dosage.cpu().numpy()],
-        axis=-1,
-    )
-    feat_scale_np = np.clip(full_pool_raw.std(axis=0), 0.1, None).astype(np.float32)
-    feat_scale_t = torch.from_numpy(feat_scale_np).to(dev)
-    full_pool = full_pool_raw / feat_scale_np
+    eval_rows = eval_ds.endpoint_indices
+    pool = torch.cat([
+        eval_ds.dataset.state_vectors[eval_rows, :7], eval_ds.dataset.regulator_dosage[eval_rows]
+    ], dim=-1)
+    if feature_scale is None:
+        feature_scale = pool.std(dim=0, unbiased=False).clamp_min(0.1)
+    feat_scale_t = feature_scale.to(dev)
+    feat_scale_np = feature_scale.cpu().numpy()
+    if permutation_pool is None:
+        permutation_pool = pool
+    full_pool = permutation_pool.cpu().numpy() / feat_scale_np
 
     w2_list: list[float] = []
     pred_disp_all: list[np.ndarray] = []
     tgt_disp_all: list[np.ndarray] = []
-    perm_disp_batches: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []  # (T_np, src_feat, tgt_feat)
+    perm_disp_batches: list[tuple[np.ndarray, np.ndarray]] = []
 
     pred_d_si, true_d_si = [], []
     pred_d_mg, true_d_mg = [], []
     pred_d_ipa, true_d_ipa = [], []
     pred_d_mu, true_d_mu = [], []
     cr_pred_all, cr_tgt_all = [], []
+    kernel_squared_errors: list[np.ndarray] = []
     ifibyne_summary: dict[str, dict[str, float]] = {}
     epoch_ipa_summary: dict[str, dict[str, float]] = {}
     n_src_total = 0
@@ -796,7 +812,6 @@ def evaluate_longitudinal_predictions(
         w2_list.append(w2)
 
         src_feat = (torch.cat([tb_dev.src_batch.state_vectors[:, :7], tb_dev.src_batch.regulator_dosage], dim=-1) / feat_scale_t).cpu().numpy()
-        tgt_feat = tgt_cloud.cpu().numpy()
         pred_disp = pred_cloud.cpu().numpy() - src_feat
         tgt_disp = (
             np.concatenate([tgts["state_push"][:, :7].cpu().numpy(), tgts["reg_push"].cpu().numpy()], axis=-1) / feat_scale_np
@@ -804,10 +819,16 @@ def evaluate_longitudinal_predictions(
         )
         pred_disp_all.append(pred_disp)
         tgt_disp_all.append(tgt_disp)
-        perm_disp_batches.append((tb_dev.transport_matrix.cpu().numpy(), src_feat, tgt_feat))
+        perm_disp_batches.append((tb_dev.transport_matrix.cpu().numpy(), src_feat))
 
         cr_pred_all.append(pkt.pred_next_cr_fates.cpu().numpy())
         cr_tgt_all.append(tgts["cr_fates_push"].cpu().numpy())
+        kernel_targets = tb_dev.cellrank2_fate_targets()
+        if kernel_targets is not None:
+            kernel_fates, kernel_valid = kernel_targets
+            if bool(kernel_valid.any()):
+                sq_error = (pkt.pred_next_cr_fates[kernel_valid] - kernel_fates[kernel_valid]).square().sum(dim=-1)
+                kernel_squared_errors.append(sq_error.cpu().numpy())
 
         v_apa = tgts["valid_delta_apa_mask"].cpu().numpy()
         d_si_p = (pkt.next_apa_metrics["shortening_index"] - pkt.src_apa_metrics["shortening_index"]).cpu().numpy()
@@ -870,19 +891,10 @@ def evaluate_longitudinal_predictions(
     else:
         for p_i in range(int(n_permutations)):
             perm_tgts = []
-            for T_np, src_f, tgt_f in perm_disp_batches:
-                if len(perm_disp_batches) > 1:
-                    col_perm = rng.permutation(T_np.shape[1])
-                    # Also randomly swap target pools across transitions to break epoch pairing
-                    pool_idx = rng.choice(full_pool.shape[0], size=T_np.shape[1], replace=False if full_pool.shape[0] >= T_np.shape[1] else True)
-                    tgt_perm = full_pool[pool_idx][:, :] if len(perm_disp_batches) == 1 else full_pool[pool_idx]
-                    T_perm = T_np[:, col_perm]
-                    perm_tgts.append(T_perm @ tgt_perm - src_f)
-                else:
-                    pool_idx = rng.choice(full_pool.shape[0], size=T_np.shape[1], replace=False if full_pool.shape[0] >= T_np.shape[1] else True)
-                    col_perm = rng.permutation(T_np.shape[1])
-                    T_perm = T_np[:, col_perm]
-                    perm_tgts.append(T_perm @ full_pool[pool_idx] - src_f)
+            for T_np, src_f in perm_disp_batches:
+                col_perm = rng.permutation(T_np.shape[1])
+                pool_idx = rng.choice(full_pool.shape[0], size=T_np.shape[1], replace=False)
+                perm_tgts.append(T_np[:, col_perm] @ full_pool[pool_idx] - src_f)
             null_cos[p_i] = _cosine_sim_rows(pred_disp_cat, np.concatenate(perm_tgts, axis=0))
         null_mean = float(null_cos.mean())
         null_std = float(null_cos.std())
@@ -913,6 +925,7 @@ def evaluate_longitudinal_predictions(
     cr_t_arr = np.concatenate(cr_tgt_all, axis=0)
     cr_brier = float(np.mean(np.sum((cr_p_arr - cr_t_arr) ** 2, axis=-1)))
     cr_ece = _compute_multiclass_ece(cr_p_arr, cr_t_arr)
+    kernel_errors = np.concatenate(kernel_squared_errors) if kernel_squared_errors else np.empty(0)
 
     return LongitudinalEvalMetrics(
         model_name=model_name,
@@ -939,7 +952,105 @@ def evaluate_longitudinal_predictions(
         cr2_fate_ece=cr_ece,
         ifibyne_transitions=ifibyne_summary,
         epoch_ipa_trajectory=epoch_ipa_summary,
+        n_cellrank2_kernel_targets=int(kernel_errors.size),
+        cellrank2_kernel_brier=float(kernel_errors.mean()) if kernel_errors.size else None,
     )
+
+
+def _validate_benchmark_split(
+    train_ds: LongitudinalPushforwardDataset,
+    eval_ds: LongitudinalPushforwardDataset,
+    held_out_epochs: set[int],
+) -> torch.Tensor:
+    train_rows = train_ds.endpoint_indices
+    if not train_rows.numel() or not eval_ds.couplings:
+        raise ValueError("Training and evaluation must each contain at least one transition.")
+    for dataset in (train_ds, eval_ds):
+        row_epochs = dataset.dataset.state_vectors[:, EPOCH_ONEHOT_SLICE].argmax(dim=1)
+        for coupling in dataset.couplings:
+            if not bool((row_epochs[coupling.source_indices] == coupling.source_epoch_idx).all()) or not bool(
+                (row_epochs[coupling.target_indices] == coupling.target_epoch_idx).all()
+            ):
+                raise ValueError(f"Observed epochs do not match the endpoints of {coupling.step_id}.")
+    train_epochs = {epoch for c in train_ds.couplings for epoch in (c.source_epoch_idx, c.target_epoch_idx)}
+    overlap_epochs = held_out_epochs & train_epochs
+    if overlap_epochs:
+        raise ValueError(f"Held-out epochs appear in training transitions: {sorted(overlap_epochs)}.")
+    if not held_out_epochs <= {c.target_epoch_idx for c in eval_ds.couplings}:
+        raise ValueError("Each held-out epoch must be a target in the evaluation transitions.")
+    train_ids = {train_ds.dataset.sample_ids[i] for i in train_rows.tolist()}
+    eval_targets = {eval_ds.dataset.sample_ids[i] for c in eval_ds.couplings for i in c.target_indices.tolist()}
+    if train_ids & eval_targets:
+        raise ValueError("Evaluation target metacells appear in training transitions.")
+    return train_rows
+
+
+def _closed_loop_rollouts(
+    model: UTRNNetV02VectorField,
+    scaffold: HeteroData,
+    dataset: LongitudinalPushforwardDataset,
+    paths: Sequence[tuple[EpochTransportCoupling, EpochTransportCoupling]],
+    feature_scale: torch.Tensor,
+    min_gene_umi: float,
+    device: torch.device,
+) -> dict[str, list[dict[str, int | float | None]]]:
+    """Score free-running trajectories against held-out one- and two-step OT pushforwards."""
+    results = {}
+    for first, second in paths:
+        index = next(i for i, coupling in enumerate(dataset.couplings) if coupling is first)
+        first_batch = dataset.get_transition_batch(index, attach_scaffold=False).to(device)
+        anchor = first_batch.src_batch
+        sequence = (first.source_epoch_idx, first.target_epoch_idx, second.target_epoch_idx)
+        rollout = model.field.rollout(
+            scaffold, anchor.state_vectors, anchor.regulator_dosage, anchor.pas_to_gene_idx,
+            anchor.pas_relative_pos, anchor.pas_rank_pos, anchor.pas_site_class,
+            epoch_sequence=sequence, pas_reliable_mask=anchor.pas_reliable_mask,
+            total_umi_per_sample=anchor.total_umi_per_sample,
+        )
+
+        # Align the intermediate support by metacell ID through the row positions of one evaluation dataset.
+        second_source = {i: j for j, i in enumerate(second.source_indices.tolist())}
+        link = [(j, second_source[i]) for j, i in enumerate(first.target_indices.tolist()) if i in second_source]
+        if not link:
+            raise ValueError(f"No shared intermediate metacells between {first.step_id} and {second.step_id}.")
+        first_columns, second_rows = zip(*link)
+        path_transport = first.transport_matrix[:, list(first_columns)] @ second.transport_matrix[list(second_rows)]
+        supported = path_transport.sum(dim=1) > 1e-8
+        if not bool(supported.any()):
+            raise ValueError(f"No composed OT transport mass between {first.step_id} and {second.step_id}.")
+        path_transport = path_transport[supported]
+        path_transport = path_transport / path_transport.sum(dim=1, keepdim=True)
+        second_batch = LongitudinalTransitionBatch(
+            step_id=f"E{sequence[0]}_to_E{sequence[2]}",
+            source_epoch_idx=sequence[0], target_epoch_idx=sequence[2],
+            src_batch=dataset.dataset.as_batch(first.source_indices[supported].tolist(), attach_scaffold=False),
+            tgt_batch=dataset.dataset.as_batch(second.target_indices.tolist(), attach_scaffold=False),
+            transport_matrix=path_transport,
+        ).to(device)
+
+        path_metrics = []
+        for horizon, tb, rows in (
+            (1, first_batch, slice(None)), (2, second_batch, supported.to(device)),
+        ):
+            targets = tb.compute_pushforward_targets(min_gene_umi=min_gene_umi)
+            pred_cloud = torch.cat([rollout.states[horizon][rows, :7], rollout.regulators[horizon][rows]], dim=-1)
+            tgt_cloud = torch.cat([targets["tgt_state"][:, :7], targets["tgt_reg"]], dim=-1)
+            scale = feature_scale.to(device)
+            sinkhorn = compute_sinkhorn_w2_distance(
+                pred_cloud / scale, tgt_cloud / scale, b=targets["tgt_marginal"], eps=0.2, n_iters=25,
+            )
+            valid_ipa = targets["valid_delta_apa_mask"]
+            path_metrics.append({
+                "epoch": sequence[horizon],
+                "n_source_samples": tb.src_batch.batch_size,
+                "n_valid_ipa": int(valid_ipa.sum().item()),
+                "sinkhorn_w2_distance": float(sinkhorn.item()),
+                "pred_mean_ipa": float(rollout.apa_metrics[horizon]["ipa_fraction"][rows][valid_ipa].mean().item())
+                if bool(valid_ipa.any()) else None,
+                "emp_mean_ipa": float(targets["ipa_push"][valid_ipa].mean().item()) if bool(valid_ipa.any()) else None,
+            })
+        results["->".join(f"E{epoch}" for epoch in sequence)] = path_metrics
+    return results
 
 
 def run_longitudinal_field_benchmark(
@@ -950,50 +1061,67 @@ def run_longitudinal_field_benchmark(
     *,
     split_name: str = "held_out_involution",
     output_dir: Path | str | None = None,
+    held_out_epochs: Sequence[int] = (),
+    rollout_paths: Sequence[tuple[int, int, int]] = (),
 ) -> LongitudinalBenchmarkReport:
-    """Train & evaluate ZeroVelocity, LinearDrift, NonGraphMLPField, and UTRNNetV02VectorField on identical splits."""
+    """Train on selected transitions and evaluate held-out targets and closed-loop epoch paths."""
     cfg = config or LongitudinalBenchmarkConfig()
     assert_no_cell_level_pairing(cfg.allow_cell_level_pairing, context="run_longitudinal_field_benchmark.cfg")
     assert_no_cell_level_pairing(train_ds.allow_cell_level_pairing, context="run_longitudinal_field_benchmark.train")
     assert_no_cell_level_pairing(eval_ds.allow_cell_level_pairing, context="run_longitudinal_field_benchmark.eval")
+
+    held_out = set(held_out_epochs)
+    train_rows = _validate_benchmark_split(train_ds, eval_ds, held_out)
+    one_step_eval = eval_ds.subset_by_steps([c.step_id for c in eval_ds.couplings if c.source_epoch_idx not in held_out])
+    if not one_step_eval.couplings:
+        raise ValueError("One-step evaluation requires transitions with an observed source outside the held-out epochs.")
+    paths = []
+    for path in rollout_paths:
+        start, middle, end = path
+        if start in held_out or start + 1 != middle or middle + 1 != end:
+            raise ValueError(f"Rollout {path} must cover consecutive epochs from an observed anchor.")
+        first = [c for c in eval_ds.couplings if (c.source_epoch_idx, c.target_epoch_idx) == (start, middle)]
+        second = [c for c in eval_ds.couplings if (c.source_epoch_idx, c.target_epoch_idx) == (middle, end)]
+        if len(first) != 1 or len(second) != 1:
+            raise ValueError(f"Rollout {path} requires exactly one evaluation coupling per step.")
+        paths.append((first[0], second[0]))
 
     dev = resolve_device(cfg.device)
     scaffold_dev = scaffold.to(dev)
     state_dim = int(train_ds.dataset.state_vectors.shape[1])
     n_reg_total = int(train_ds.dataset.regulator_dosage.shape[1])
 
-    cont_train = train_ds.dataset.state_vectors[:, 0:3].cpu()
-    cont_shift = cont_train.mean(dim=0)
-    cont_scale = cont_train.std(dim=0).clamp(min=0.1)
+    train_state = train_ds.dataset.state_vectors[train_rows].cpu()
+    cont_shift = train_state[:, :3].mean(dim=0)
+    cont_scale = train_state[:, :3].std(dim=0, unbiased=False).clamp_min(0.1)
+    train_features = torch.cat([train_state[:, :7], train_ds.dataset.regulator_dosage[train_rows].cpu()], dim=-1)
+    feature_scale = train_features.std(dim=0, unbiased=False).clamp_min(0.1)
+    # Use the selected cohort for a cross-epoch null, counting shared forecast anchors once.
+    train_ids = {train_ds.dataset.sample_ids[i] for i in train_rows.tolist()}
+    novel_rows = [i for i in eval_ds.endpoint_indices.tolist() if eval_ds.dataset.sample_ids[i] not in train_ids]
+    eval_features = torch.cat([
+        eval_ds.dataset.state_vectors[novel_rows, :7], eval_ds.dataset.regulator_dosage[novel_rows],
+    ], dim=-1).cpu()
+    permutation_pool = torch.cat([train_features, eval_features], dim=0)
+
+    def evaluate(name: str, predictor: Any) -> LongitudinalEvalMetrics:
+        return evaluate_longitudinal_predictions(
+            name, scaffold, one_step_eval, predictor,
+            min_gene_umi=cfg.min_gene_umi_eval, n_permutations=cfg.n_permutations, seed=cfg.seed,
+            device=dev, feature_scale=feature_scale, permutation_pool=permutation_pool,
+        )
 
     metrics_by_model: dict[str, LongitudinalEvalMetrics] = {}
     training_losses: dict[str, list[float]] = {}
+    closed_loop_by_model: dict[str, dict[str, list[dict[str, int | float | None]]]] = {}
 
     # 1. ZeroVelocityBaseline
     zv = ZeroVelocityBaseline().fit(train_ds)
-    metrics_by_model["zero_velocity"] = evaluate_longitudinal_predictions(
-        "zero_velocity",
-        scaffold,
-        eval_ds,
-        zv,
-        min_gene_umi=cfg.min_gene_umi_eval,
-        n_permutations=cfg.n_permutations,
-        seed=cfg.seed,
-        device=dev,
-    )
+    metrics_by_model["zero_velocity"] = evaluate("zero_velocity", zv)
 
     # 2. LinearDriftBaseline
     lin = LinearDriftBaseline(alpha=cfg.ridge_alpha).fit(train_ds)
-    metrics_by_model["linear_drift"] = evaluate_longitudinal_predictions(
-        "linear_drift",
-        scaffold,
-        eval_ds,
-        lin,
-        min_gene_umi=cfg.min_gene_umi_eval,
-        n_permutations=cfg.n_permutations,
-        seed=cfg.seed,
-        device=dev,
-    )
+    metrics_by_model["linear_drift"] = evaluate("linear_drift", lin)
 
     # 3. NonGraphMLPField
     set_reproducible_seed(cfg.seed)
@@ -1029,60 +1157,58 @@ def run_longitudinal_field_benchmark(
         mlp_losses.append(float(np.mean(ep_loss)) if ep_loss else 0.0)
     mlp_field.eval()
     training_losses["non_graph_mlp_field"] = mlp_losses
-    metrics_by_model["non_graph_mlp_field"] = evaluate_longitudinal_predictions(
-        "non_graph_mlp_field",
-        scaffold,
-        eval_ds,
-        mlp_field,
-        min_gene_umi=cfg.min_gene_umi_eval,
-        n_permutations=cfg.n_permutations,
-        seed=cfg.seed,
-        device=dev,
-    )
+    metrics_by_model["non_graph_mlp_field"] = evaluate("non_graph_mlp_field", mlp_field)
 
-    # 4. UTRNNetV02VectorField
-    set_reproducible_seed(cfg.seed)
-    utr_vf = UTRNNetV02VectorField(
-        hidden_channels=cfg.hidden_channels,
-        state_dim=state_dim,
-        num_layers=cfg.num_layers,
-        heads=cfg.heads,
-        dropout=cfg.dropout,
-        integrator=cfg.integrator,
-        n_substeps=cfg.n_substeps,
-        scaffold_graph=scaffold,
-        allow_cell_level_pairing=False,
-    ).to(dev)
-    utr_vf.field.set_manifold_normalization(cont_shift, cont_scale)
-    opt_utr = torch.optim.AdamW(utr_vf.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
-    utr_losses: list[float] = []
+    # Fit matched UTRNNet variants when cross-epoch CellRank 2 mass is available.
+    n_kernel_targets = 0
+    for tb in train_batches:
+        targets = tb.cellrank2_fate_targets()
+        if targets is not None:
+            n_kernel_targets += int(targets[1].sum().item())
+    variants = {"utrnnet_v02_vector_field": cfg.cellrank2_kernel_weight}
+    if n_kernel_targets and cfg.cellrank2_kernel_weight > 0:
+        variants["utrnnet_v02_vector_field_wot_only"] = 0.0
 
-    utr_vf.train()
-    for ep in range(cfg.epochs):
-        ep_loss = []
-        order = torch.randperm(len(train_batches)).tolist()
-        for idx in order:
-            tb = train_batches[idx]
-            opt_utr.zero_grad()
-            vf_out = utr_vf.forward_transition(scaffold_dev, tb)
-            loss, _ = utr_vf.field.compute_pushforward_loss(vf_out, tb, min_gene_umi=1.0)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(utr_vf.parameters(), max_norm=2.0)
-            opt_utr.step()
-            ep_loss.append(float(loss.detach().cpu().item()))
-        utr_losses.append(float(np.mean(ep_loss)) if ep_loss else 0.0)
-    utr_vf.eval()
-    training_losses["utrnnet_v02_vector_field"] = utr_losses
-    metrics_by_model["utrnnet_v02_vector_field"] = evaluate_longitudinal_predictions(
-        "utrnnet_v02_vector_field",
-        scaffold,
-        eval_ds,
-        utr_vf,
-        min_gene_umi=cfg.min_gene_umi_eval,
-        n_permutations=cfg.n_permutations,
-        seed=cfg.seed,
-        device=dev,
-    )
+    for name, kernel_weight in variants.items():
+        set_reproducible_seed(cfg.seed)
+        utr_vf = UTRNNetV02VectorField(
+            hidden_channels=cfg.hidden_channels,
+            state_dim=state_dim,
+            num_layers=cfg.num_layers,
+            heads=cfg.heads,
+            dropout=cfg.dropout,
+            integrator=cfg.integrator,
+            n_substeps=cfg.n_substeps,
+            scaffold_graph=scaffold,
+            allow_cell_level_pairing=False,
+        ).to(dev)
+        utr_vf.field.set_manifold_normalization(cont_shift, cont_scale)
+        opt_utr = torch.optim.AdamW(utr_vf.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+        utr_losses: list[float] = []
+
+        utr_vf.train()
+        for _ in range(cfg.epochs):
+            ep_loss = []
+            order = torch.randperm(len(train_batches)).tolist()
+            for idx in order:
+                tb = train_batches[idx]
+                opt_utr.zero_grad()
+                vf_out = utr_vf.forward_transition(scaffold_dev, tb)
+                loss, _ = utr_vf.field.compute_pushforward_loss(
+                    vf_out, tb, min_gene_umi=1.0, cellrank2_kernel_weight=kernel_weight,
+                )
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(utr_vf.parameters(), max_norm=2.0)
+                opt_utr.step()
+                ep_loss.append(float(loss.detach().cpu().item()))
+            utr_losses.append(float(np.mean(ep_loss)))
+        utr_vf.eval()
+        training_losses[name] = utr_losses
+        metrics_by_model[name] = evaluate(name, utr_vf)
+        if paths:
+            closed_loop_by_model[name] = _closed_loop_rollouts(
+                utr_vf, scaffold_dev, eval_ds, paths, feature_scale, cfg.min_gene_umi_eval, dev,
+            )
 
     report = LongitudinalBenchmarkReport(
         seed=cfg.seed,
@@ -1090,9 +1216,12 @@ def run_longitudinal_field_benchmark(
         split_name=split_name,
         allow_cell_level_pairing=False,
         train_steps=train_ds.step_ids,
-        eval_steps=eval_ds.step_ids,
+        eval_steps=one_step_eval.step_ids,
         metrics_by_model=metrics_by_model,
         training_losses=training_losses,
+        held_out_epochs=sorted(held_out),
+        closed_loop_by_model=closed_loop_by_model,
+        n_cellrank2_training_targets=n_kernel_targets,
     )
     if output_dir is not None:
         out_p = Path(output_dir)
