@@ -66,6 +66,7 @@ class V02BenchmarkConfig:
     ridge_alpha: float = 10.0
     min_gene_umi_eval: float = 5.0
     device: str = "auto"
+    measure_cuda_peak: bool = False
 
 
 @dataclass
@@ -76,14 +77,18 @@ class V02BenchmarkReport:
     device: str
     metrics_by_model: dict[str, V02EvalMetrics]
     training_losses: dict[str, list[float]] = field(default_factory=dict)
+    full_model_peak_cuda_bytes: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "seed": self.seed,
             "device": self.device,
             "metrics_by_model": {k: asdict(v) for k, v in self.metrics_by_model.items()},
             "training_losses": self.training_losses,
         }
+        if self.full_model_peak_cuda_bytes is not None:
+            result["full_model_peak_cuda_bytes"] = self.full_model_peak_cuda_bytes
+        return result
 
 
 def _pearson_corr(x: np.ndarray, y: np.ndarray) -> float:
@@ -382,18 +387,19 @@ class RidgeRegressionBaseline:
         idx_g = train_ds.pas_to_gene_idx.cpu().to(torch.long)
         n_genes = train_ds.gene_log1p_cp10k.shape[1]
 
-        # Compute empirical smoothed log-odds targets per PAS
+        # Center log counts within each reliably observed training simplex. A shared
+        # row mean would make the fitted targets depend on held-out genes' counts.
         y_rel = torch.where(m_pas, y_pas.clamp(min=0.0), torch.zeros_like(y_pas))
         Y_g = torch.zeros((n_samp, n_genes), dtype=torch.float32)
         Y_g.index_add_(1, idx_g, y_rel)
-        k_per_gene = torch.zeros((n_genes,), dtype=torch.float32)
-        k_per_gene.index_add_(0, idx_g, torch.ones(y_pas.shape[1], dtype=torch.float32))
-        p_smooth = (y_rel + 0.5) / (Y_g[:, idx_g] + 0.5 * k_per_gene[idx_g]).clamp(min=1.0)
-        pas_target_logits = torch.log(p_smooth.clamp(min=1e-4))
-        pas_target_logits = pas_target_logits - pas_target_logits.mean(dim=1, keepdim=True)
+        pas_valid = m_pas & g_mask[:, idx_g] & (Y_g[:, idx_g] >= 1.0)
+        log_counts = torch.log(y_rel + 0.5)
+        log_sum = torch.zeros_like(Y_g).index_add_(1, idx_g, log_counts.masked_fill(~pas_valid, 0))
+        log_count = torch.zeros_like(Y_g).index_add_(1, idx_g, pas_valid.to(torch.float32))
+        log_mean = log_sum / log_count.clamp_min(1.0)
+        pas_target_logits = log_counts - log_mean[:, idx_g]
 
         # Solve per-PAS Ridge weighted by reliable mask
-        pas_valid = m_pas & g_mask[:, idx_g] & (Y_g[:, idx_g] >= 1.0)
         n_pas = y_pas.shape[1]
         w_pas = torch.zeros((d_in, n_pas), dtype=torch.float32)
         b_pas = torch.zeros((n_pas,), dtype=torch.float32)
@@ -647,7 +653,7 @@ def _train_and_eval_non_graph_mlp(
                 alpha, b.pas_counts, b.pas_to_gene_idx, b.pas_reliable_mask, b.gene_eval_mask, n_genes=n_genes
             )
             jsd = compute_masked_simplex_jsd(
-                pas_probs, b.pas_counts, b.pas_to_gene_idx, b.pas_reliable_mask, b.gene_eval_mask, n_genes=n_genes, min_gene_umi=10.0
+                pas_probs, b.pas_counts, b.pas_to_gene_idx, b.pas_reliable_mask, b.gene_eval_mask, n_genes=n_genes, min_gene_umi=20.0
             )
             g_mask = b.gene_abundance_eval_mask if b.gene_abundance_eval_mask is not None else b.gene_eval_mask
             tgt_raw_log1p = torch.log1p(b.gene_counts.clamp(min=0.0))
@@ -795,6 +801,9 @@ def run_v02_simplex_benchmark(
         couple_utr_abundance=True,
         scaffold_graph=scaffold,
     )
+    measure_peak = cfg.measure_cuda_peak and dev.type == "cuda"
+    if measure_peak:
+        torch.cuda.reset_peak_memory_stats(dev)
     full_m, full_loss = _train_and_eval_v02_model(
         "utrnnet_v02_full", full_model, scaffold, train_ds, test_ds, cfg, dev
     )
@@ -806,6 +815,7 @@ def run_v02_simplex_benchmark(
         device=str(dev),
         metrics_by_model=metrics_by_model,
         training_losses=training_losses,
+        full_model_peak_cuda_bytes=torch.cuda.max_memory_allocated(dev) if measure_peak else None,
     )
     if output_dir is not None:
         out_p = Path(output_dir)
