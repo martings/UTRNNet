@@ -893,7 +893,11 @@ def evaluate_longitudinal_predictions(
             perm_tgts = []
             for T_np, src_f in perm_disp_batches:
                 col_perm = rng.permutation(T_np.shape[1])
-                pool_idx = rng.choice(full_pool.shape[0], size=T_np.shape[1], replace=False)
+                pool_idx = rng.choice(
+                    full_pool.shape[0],
+                    size=T_np.shape[1],
+                    replace=full_pool.shape[0] < T_np.shape[1],
+                )
                 perm_tgts.append(T_np[:, col_perm] @ full_pool[pool_idx] - src_f)
             null_cos[p_i] = _cosine_sim_rows(pred_disp_cat, np.concatenate(perm_tgts, axis=0))
         null_mean = float(null_cos.mean())
