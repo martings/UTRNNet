@@ -589,10 +589,11 @@ class _FactorizedEdgeAttnLayer(nn.Module):
                     dst_c = dst_c[:, None, None]
                     sum_exp.scatter_add_(0, dst_c.expand_as(exp_c), exp_c)
                     dst_buf.scatter_add_(0, dst_c.expand_as(msg_c), msg_c)
-                # Every nonempty destination has a max-shifted weight of one. The
-                # clamp keeps only zero-edge destinations from dividing by zero.
+                # Use a small epsilon floor (1e-12) so zero-edge destinations never divide
+                # by zero while degree-1 destinations (sum_exp == 1.0) keep non-zero
+                # denominator gradients for exact softmax quotient-rule parity.
                 numerator = dst_buf.view(n_dst, bsz, self.heads, self.head_dim)
-                dst_buf = (numerator / sum_exp.clamp_min(1).unsqueeze(-1)).flatten(start_dim=2)
+                dst_buf = (numerator / sum_exp.clamp_min(1e-12).unsqueeze(-1)).flatten(start_dim=2)
 
             agg_messages[dst_t].append(dst_buf.transpose(0, 1))  # [B, N_dst, D]
 
