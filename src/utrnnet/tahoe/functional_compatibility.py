@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from typing import Any
 import numpy as np
 
+from utrnnet.priors.orthologs import to_human_symbol
+
 
 # Canonical functional program definitions (Reactome / GO gene set signatures)
 REFERENCE_FUNCTIONAL_PROGRAMS: dict[str, dict[str, Any]] = {
@@ -56,6 +58,44 @@ REFERENCE_FUNCTIONAL_PROGRAMS: dict[str, dict[str, Any]] = {
     },
 }
 
+MAMMARY_EPITHELIAL_PROGRAMS: dict[str, dict[str, Any]] = {
+    "mammary_basal_myoepithelial": {
+        "program_id": "MAMMARY:BASAL_MYOEPITHELIAL",
+        "name": "Mammary basal and myoepithelial contractile program",
+        "genes": [
+            "KRT14", "KRT5", "ACTA2", "MYH11", "MYL9", "TAGLN", "CNN1", "ITGA6", "ITGB1",
+        ],
+    },
+    "mammary_luminal_hormone_sensing": {
+        "program_id": "MAMMARY:LUMINAL_HS",
+        "name": "Mammary luminal hormone-sensing differentiation",
+        "genes": [
+            "ESR1", "PGR", "PRLR", "FOXA1", "GATA3", "AREG", "KRT8", "CDH1",
+        ],
+    },
+    "mammary_alveolar_lactation": {
+        "program_id": "MAMMARY:ALVEOLAR_LACTATION",
+        "name": "Mammary alveolar secretory and lactogenesis",
+        "genes": [
+            "CSN2", "CSN3", "LALBA", "BTN1A1", "MFGE8", "MUC15", "ELF5", "STAT5A", "STAT5B",
+        ],
+    },
+    "mammary_stem_plasticity_lif": {
+        "program_id": "MAMMARY:STEM_LIF_STAT3",
+        "name": "Mammary progenitor plasticity and LIF/STAT3 involution axis",
+        "genes": [
+            "RUNX1", "LIFR", "LIF", "STAT3", "IL6ST", "SOCS3", "GFRA1", "RET", "LGR5", "SOX9", "KIT", "PLET1",
+        ],
+    },
+    "mammary_rna_apa_machinery": {
+        "program_id": "MAMMARY:RNA_APA_REGULATORS",
+        "name": "Mammary RBP, CPA, and telescripting APA regulators",
+        "genes": [
+            "ELAVL1", "ZFP36", "NUDT21", "CPSF6", "CSTF2", "PABPN1", "SNRNP70", "SRSF1", "SRSF2", "CNOT4",
+        ],
+    },
+}
+
 
 @dataclass(frozen=True)
 class DomainCompatibilityAssessment:
@@ -73,6 +113,29 @@ class DomainCompatibilityAssessment:
     safeguard_warnings: list[str] = field(default_factory=list)
 
 
+def _normalize_expression_map_to_human(
+    expr: dict[str, float],
+    *,
+    species: str,
+    use_ortholog_bridge: bool,
+) -> dict[str, float]:
+    """Map expression keys to canonical human symbols when ortholog bridging is enabled."""
+    _ = species  # kept in signature for backwards compatibility
+    if not use_ortholog_bridge:
+        return expr
+    mapped: dict[str, float] = {}
+    canonical_seen: set[str] = set()
+    for raw_sym, val in expr.items():
+        human_sym = to_human_symbol(raw_sym, strict=False)
+        key = human_sym if human_sym is not None else raw_sym
+        if raw_sym == key:
+            mapped[key] = float(val)
+            canonical_seen.add(key)
+        elif key not in mapped and key not in canonical_seen:
+            mapped[key] = float(val)
+    return mapped
+
+
 def evaluate_domain_compatibility(
     reference_expression: dict[str, float],
     target_expression: dict[str, float],
@@ -81,6 +144,10 @@ def evaluate_domain_compatibility(
     target_context: str = "scPolASeq:primary_immune_cells",
     min_shared_gene_jaccard: float = 0.60,
     min_compatibility_score: float = 0.50,
+    reference_species: str = "human",
+    target_species: str = "human",
+    use_ortholog_bridge: bool = True,
+    programs: dict[str, dict[str, Any]] | None = None,
 ) -> DomainCompatibilityAssessment:
     """Calculate an exploratory functional-compatibility heuristic.
 
@@ -88,8 +155,16 @@ def evaluate_domain_compatibility(
     correlations, and a cell-cycle penalty. It is not the latent Wasserstein/MMD
     DCI described in earlier project drafts and must not be interpreted as one.
     """
-    ref_genes = set(reference_expression.keys())
-    tgt_genes = set(target_expression.keys())
+    ref_expr = _normalize_expression_map_to_human(
+        reference_expression, species=reference_species, use_ortholog_bridge=use_ortholog_bridge
+    )
+    tgt_expr = _normalize_expression_map_to_human(
+        target_expression, species=target_species, use_ortholog_bridge=use_ortholog_bridge
+    )
+    active_programs = programs if programs is not None else REFERENCE_FUNCTIONAL_PROGRAMS
+
+    ref_genes = set(ref_expr.keys())
+    tgt_genes = set(tgt_expr.keys())
     shared_genes = ref_genes & tgt_genes
 
     if not ref_genes or not tgt_genes:
@@ -106,14 +181,14 @@ def evaluate_domain_compatibility(
     prog_corrs: dict[str, float] = {}
     valid_corrs: list[float] = []
 
-    for prog_key, prog_def in REFERENCE_FUNCTIONAL_PROGRAMS.items():
-        genes = [g for g in prog_def["genes"] if g in reference_expression and g in target_expression]
+    for prog_key, prog_def in active_programs.items():
+        genes = [g for g in prog_def["genes"] if g in ref_expr and g in tgt_expr]
         if len(genes) < 3:
             prog_corrs[prog_key] = 0.0
             continue
 
-        ref_vals = np.array([reference_expression[g] for g in genes], dtype=np.float64)
-        tgt_vals = np.array([target_expression[g] for g in genes], dtype=np.float64)
+        ref_vals = np.array([ref_expr[g] for g in genes], dtype=np.float64)
+        tgt_vals = np.array([tgt_expr[g] for g in genes], dtype=np.float64)
 
         ref_std = float(np.std(ref_vals))
         tgt_std = float(np.std(tgt_vals))
@@ -131,24 +206,43 @@ def evaluate_domain_compatibility(
 
     mean_corr = float(np.mean(valid_corrs)) if valid_corrs else 0.0
 
-    # Cell cycle divergence penalty: if reference cell line has high cell-cycle expression
-    # while target has very low or discordant cell-cycle expression
-    cc_corr = prog_corrs.get("cell_cycle_proliferation", 0.0)
-    cc_penalty = max(0.0, float(0.5 * (1.0 - cc_corr)))
+    # Cell cycle divergence penalty: only apply when cell_cycle_proliferation is in active_programs
+    if "cell_cycle_proliferation" in active_programs:
+        cc_corr = prog_corrs.get("cell_cycle_proliferation", 0.0)
+        cc_penalty = max(0.0, float(0.5 * (1.0 - cc_corr)))
+    else:
+        cc_penalty = 0.0
 
     # Exploratory compatibility heuristic in [0.0, 1.0].
     raw_index = 0.5 * shared_jaccard + 0.5 * max(0.0, mean_corr) - 0.2 * cc_penalty
     compatibility_score = float(np.clip(raw_index, 0.0, 1.0))
 
-    is_ood = (
-        compatibility_score < min_compatibility_score
-        or shared_jaccard < min_shared_gene_jaccard
-    )
+    low_score = compatibility_score < min_compatibility_score
+    low_jaccard = shared_jaccard < min_shared_gene_jaccard
+    no_evaluable_programs = len(valid_corrs) == 0
+    is_ood = low_score or low_jaccard or no_evaluable_programs
 
-    if is_ood:
+    if no_evaluable_programs:
+        warnings.append(
+            "Insufficient functional evidence: zero non-cell-cycle functional programs had >= 3 shared genes "
+            "(marking comparison OUT-OF-DOMAIN). Inferred responses must not be claimed as observed primary cell measurements."
+        )
+    if low_score and low_jaccard:
+        warnings.append(
+            f"Functional compatibility score ({compatibility_score:.3f} < {min_compatibility_score:.3f}) "
+            f"and shared gene Jaccard overlap ({shared_jaccard:.2%} < {min_shared_gene_jaccard:.2%}) mark comparison "
+            f"OUT-OF-DOMAIN. Inferred responses must not be claimed as observed primary cell measurements."
+        )
+    elif low_score:
         warnings.append(
             f"Functional compatibility score ({compatibility_score:.3f} < {min_compatibility_score:.3f}) marks comparison "
             f"OUT-OF-DOMAIN. Inferred responses must not be claimed as observed primary cell measurements."
+        )
+    elif low_jaccard:
+        warnings.append(
+            f"Shared gene Jaccard overlap ({shared_jaccard:.2%} < {min_shared_gene_jaccard:.2%}) marks comparison "
+            f"OUT-OF-DOMAIN (functional compatibility score={compatibility_score:.3f}). "
+            f"Inferred responses must not be claimed as observed primary cell measurements."
         )
 
     return DomainCompatibilityAssessment(

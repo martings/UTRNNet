@@ -23,12 +23,30 @@ from .catalog import (
     get_rbp_prior,
     list_rbps_by_class,
 )
-from .consolidator import consolidate_prior_with_scpolaseq
+from .consolidator import (
+    consolidate_prior_multi_population,
+    consolidate_prior_with_scpolaseq,
+)
 from .graph_builder import (
     DEFAULT_PRIOR_GENES,
     build_preassembled_regulatory_prior_graph,
 )
 from .hf_bundle import create_huggingface_prior_bundle
+from .orthologs import (
+    CURATED_ORTHOLOG_RECORDS,
+    DEFAULT_ORTHOLOG_BRIDGE,
+    HomologyType,
+    OrthologBridge,
+    OrthologRecord,
+    get_default_ortholog_bridge,
+    load_ortholog_bridge_tsv,
+    normalize_gene_symbol,
+    resolve_regulator_symbol,
+    to_human_ensembl_id,
+    to_human_symbol,
+    to_mouse_ensembl_id,
+    to_mouse_symbol,
+)
 
 
 def load_preassembled_prior_graph(species: str = "human", bundle_dir: Path | str | None = None) -> HeteroData:
@@ -49,18 +67,32 @@ def load_preassembled_prior_graph(species: str = "human", bundle_dir: Path | str
 
 
 __all__ = [
+    "CURATED_ORTHOLOG_RECORDS",
     "CaptureEvidenceItem",
+    "DEFAULT_ORTHOLOG_BRIDGE",
     "EvidenceCaptureTier",
+    "HomologyType",
     "IntrinsicRegulatoryVector",
+    "OrthologBridge",
+    "OrthologRecord",
     "RBP_PRIOR_REGISTRY",
     "RBPFunctionalClass",
     "RBPPriorRecord",
     "DEFAULT_PRIOR_GENES",
     "build_preassembled_regulatory_prior_graph",
+    "consolidate_prior_multi_population",
     "consolidate_prior_with_scpolaseq",
     "create_huggingface_prior_bundle",
     "export_catalog_to_dataframe",
+    "get_default_ortholog_bridge",
     "get_rbp_prior",
     "list_rbps_by_class",
+    "load_ortholog_bridge_tsv",
     "load_preassembled_prior_graph",
+    "normalize_gene_symbol",
+    "resolve_regulator_symbol",
+    "to_human_ensembl_id",
+    "to_human_symbol",
+    "to_mouse_ensembl_id",
+    "to_mouse_symbol",
 ]

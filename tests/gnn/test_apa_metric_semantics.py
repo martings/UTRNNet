@@ -179,3 +179,42 @@ def test_validation_gate_rejects_orientation_mismatch_and_unregistered_metric():
         validate_apa_metric_semantics("arbitrary_unknown_metric", 0.5)
 
     assert validate_apa_metric_semantics("arbitrary_unknown_metric", 0.5, allow_unregistered=True)
+
+
+def test_v02_simplex_ipa_and_extended3p_metrics():
+    from utrnnet.contracts import (
+        APA_METRIC_REGISTRY,
+        derive_apa_metrics_from_simplex,
+    )
+
+    for key in ("ipa_fraction", "extended3p_fraction", "pas_simplex_distribution"):
+        assert key in APA_METRIC_REGISTRY
+
+    derived = derive_apa_metrics_from_simplex(
+        [0.2, 0.3, 0.4, 0.1],
+        site_classes=["intronic_ipa", "exonic_proximal", "exonic_distal", "3primeExtended"],
+        genomic_positions=[0.0, 0.25, 0.75, 1.0],
+    )
+    assert abs(sum(derived["pas_simplex_distribution"]) - 1.0) < 1e-6
+    assert abs(derived["ipa_fraction"] - 0.2) < 1e-6
+    assert abs(derived["extended3p_fraction"] - 0.1) < 1e-6
+    assert 0.0 <= derived["shortening_index"] <= 1.0
+    assert -1.0 <= derived["magnetization_genomic"] <= 1.0
+    assert validate_apa_metric_semantics("pas_simplex_distribution", derived["pas_simplex_distribution"])
+    assert validate_apa_metric_semantics("ipa_fraction", derived["ipa_fraction"])
+    assert validate_apa_metric_semantics("extended3p_fraction", derived["extended3p_fraction"])
+
+    with pytest.raises(ValueError, match="sum to 1.0"):
+        validate_apa_metric_semantics("pas_simplex_distribution", [0.2, 0.2])
+
+    # Omitting genomic_positions or site_classes must leave those optional metrics as None
+    no_pos = derive_apa_metrics_from_simplex([0.0, 1.0, 0.0])
+    assert no_pos["magnetization_rank"] == pytest.approx(0.0)
+    assert no_pos["magnetization_genomic"] is None
+    assert no_pos["ipa_fraction"] is None
+    assert no_pos["extended3p_fraction"] is None
+
+    # Reject non-finite or non-1D genomic_positions
+    for bad_pos in ([float("nan"), 1.0], [float("inf"), 1.0], [[0.0, 1.0]]):
+        with pytest.raises(ValueError, match="genomic_positions"):
+            derive_apa_metrics_from_simplex([0.5, 0.5], genomic_positions=bad_pos)

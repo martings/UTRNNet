@@ -23,6 +23,7 @@ from .benchmark import (
     run_four_model_tahoe_benchmark,
 )
 from .functional_compatibility import (
+    MAMMARY_EPITHELIAL_PROGRAMS,
     REFERENCE_FUNCTIONAL_PROGRAMS,
     DomainCompatibilityAssessment,
     evaluate_domain_compatibility,
@@ -44,6 +45,7 @@ __all__ = [
     "EXPRESSION_COLUMNS",
     "GENE_COLUMNS",
     "GeneGraphDeltaPredictor",
+    "MAMMARY_EPITHELIAL_PROGRAMS",
     "REFERENCE_FUNCTIONAL_PROGRAMS",
     "RegularizedMLPDeltaPredictor",
     "RegulatoryPriorHeteroDeltaPredictor",

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 import numpy as np
 import pandas as pd
 import torch
@@ -25,6 +25,11 @@ from utrnnet.contracts.schema import (
     SCHEMA_VERSION,
     validate_cell_regulatory_state,
 )
+from utrnnet.priors.orthologs import (
+    resolve_regulator_symbol,
+    to_human_symbol,
+    to_mouse_symbol,
+)
 
 
 def consolidate_prior_with_scpolaseq(
@@ -32,9 +37,11 @@ def consolidate_prior_with_scpolaseq(
     *,
     gene_expression_by_population: pd.DataFrame | None = None,
     regulator_abundance_by_population: pd.DataFrame | None = None,
+    cpa_expression_by_population: pd.DataFrame | None = None,
     pas_quantification_by_population: pd.DataFrame | None = None,
     population_metadata: pd.DataFrame | None = None,
     population_name: str = "cohort_population",
+    add_missing_genes: bool = False,
 ) -> HeteroData:
     """Consolidate a pre-assembled regulatory prior graph with quantitative scPolASeq cohort data.
 
@@ -74,26 +81,32 @@ def consolidate_prior_with_scpolaseq(
             g["population"].x_missing_mask[0, 1] = False
     g["population"].node_ids = [f"population:{population_name}"]
 
-    # 2. Update Regulators with observed cell-type abundances
+    # 2. Update Regulators with observed cell-type abundances (ortholog-aware)
     if regulator_abundance_by_population is not None and len(regulator_abundance_by_population) > 0:
         reg_df = regulator_abundance_by_population.copy()
-        if "regulator" in reg_df.columns:
-            reg_map = {}
+        reg_col = next(
+            (c for c in ("regulator", "gene_symbol", "symbol") if c in reg_df.columns),
+            None,
+        )
+        if reg_col is not None:
+            reg_symbols = list(getattr(g["regulator"], "regulator_symbols", []))
+            reg_map: dict[str, tuple[float | None, float | None]] = {}
             for _, r in reg_df.iterrows():
-                sym = str(r["regulator"]).strip().upper()
+                raw_sym = str(r[reg_col]).strip()
+                resolved = resolve_regulator_symbol(raw_sym, target_set=reg_symbols)
+                if resolved is None:
+                    continue
                 umi = r.get("mean_umi_per_cell", r.get("mean_umi"))
                 ab_fact = r.get("abundance_factor")
                 if pd.notna(umi) or pd.notna(ab_fact):
-                    reg_map[sym] = (
+                    reg_map[resolved] = (
                         float(umi) if pd.notna(umi) else None,
                         float(ab_fact) if pd.notna(ab_fact) else None,
                     )
 
-            reg_symbols = getattr(g["regulator"], "regulator_symbols", [])
             for i, sym in enumerate(reg_symbols):
-                sym_u = sym.strip().upper()
-                if sym_u in reg_map:
-                    umi, ab_fact = reg_map[sym_u]
+                if sym in reg_map:
+                    umi, ab_fact = reg_map[sym]
                     if umi is not None:
                         g["regulator"].x[i, 0] = float(np.log1p(max(0.0, umi)))
                         g["regulator"].x_missing_mask[i, 0] = False
@@ -105,16 +118,69 @@ def consolidate_prior_with_scpolaseq(
                             g, "regulator", i, float(np.log1p(max(0.0, umi)))
                         )
 
-    # 3. Update Genes with observed cell-type expression and APA metrics
+    # 2b. Update CPA factors with observed cell-type expression (ortholog-aware)
+    if (
+        cpa_expression_by_population is not None
+        and len(cpa_expression_by_population) > 0
+        and "cpa_factor" in g.node_types
+        and g["cpa_factor"].x.shape[0] > 0
+    ):
+        cpa_df = cpa_expression_by_population.copy()
+        cpa_col = next(
+            (c for c in ("cpa_factor", "factor", "regulator", "gene_symbol", "symbol") if c in cpa_df.columns),
+            None,
+        )
+        if cpa_col is not None:
+            cpa_symbols = list(getattr(g["cpa_factor"], "cpa_symbols", []))
+            cpa_map: dict[str, tuple[float | None, float | None]] = {}
+            for _, r in cpa_df.iterrows():
+                raw_sym = str(r[cpa_col]).strip()
+                resolved = resolve_regulator_symbol(raw_sym, target_set=cpa_symbols)
+                if resolved is None:
+                    continue
+                expr_val = r.get("mean_expr", r.get("mean_umi_per_cell", r.get("mean_umi")))
+                pct_val = r.get("pct_expressing")
+                if pd.notna(expr_val) or pd.notna(pct_val):
+                    cpa_map[resolved] = (
+                        float(expr_val) if pd.notna(expr_val) else None,
+                        float(pct_val) if pd.notna(pct_val) else None,
+                    )
+
+            for c_idx, sym in enumerate(cpa_symbols):
+                if sym in cpa_map:
+                    expr_val, pct_val = cpa_map[sym]
+                    if expr_val is not None:
+                        g["cpa_factor"].x[c_idx, 0] = float(np.log1p(max(0.0, expr_val)))
+                        g["cpa_factor"].x_missing_mask[c_idx, 0] = False
+                    if pct_val is not None:
+                        g["cpa_factor"].x[c_idx, 1] = pct_val
+                        g["cpa_factor"].x_missing_mask[c_idx, 1] = False
+
+    # 3. Update Genes with observed cell-type expression and APA metrics (ortholog-aware)
     if gene_expression_by_population is not None and len(gene_expression_by_population) > 0:
         gene_df = gene_expression_by_population.copy()
         if "gene_symbol" in gene_df.columns:
-            gene_map = {}
+            gene_symbols = list(getattr(g["gene"], "gene_symbols", []))
+            gene_map: dict[str, pd.Series] = {}
+            unmatched_rows: list[tuple[str, pd.Series]] = []
             for _, r in gene_df.iterrows():
                 sym = str(r["gene_symbol"]).strip()
-                gene_map[sym] = r
+                resolved_gene = _resolve_gene_symbol(sym, gene_symbols)
+                if resolved_gene is not None:
+                    gene_map[resolved_gene] = r
+                else:
+                    unmatched_rows.append((sym, r))
 
-            gene_symbols = getattr(g["gene"], "gene_symbols", [])
+            if add_missing_genes and unmatched_rows:
+                for sym, r in unmatched_rows:
+                    existing = _resolve_gene_symbol(sym, gene_symbols)
+                    if existing is not None:
+                        gene_map[existing] = r
+                        continue
+                    _append_gene_node(g, sym)
+                    gene_symbols.append(sym)
+                    gene_map[sym] = r
+
             for g_idx, sym in enumerate(gene_symbols):
                 if sym in gene_map:
                     row = gene_map[sym]
@@ -154,8 +220,13 @@ def consolidate_prior_with_scpolaseq(
                 )
                 if site_column is None:
                     continue
+                gene_candidates = {parts[1]}
+                for fn in (to_human_symbol, to_mouse_symbol):
+                    alt = fn(parts[1])
+                    if alt is not None:
+                        gene_candidates.add(alt)
                 match = pas_df[
-                    (pas_df["gene_symbol"].astype(str) == parts[1])
+                    (pas_df["gene_symbol"].astype(str).isin(gene_candidates))
                     & (pas_df[site_column].astype(str) == parts[2])
                 ]
             if match.empty:
@@ -189,6 +260,180 @@ def consolidate_prior_with_scpolaseq(
         raise ValueError(f"Consolidated graph failed validation: {rep.errors}")
 
     return g
+
+
+def consolidate_prior_multi_population(
+    prior_graph: HeteroData,
+    *,
+    populations: Sequence[str] | None = None,
+    gene_expression_by_population: pd.DataFrame | None = None,
+    regulator_abundance_by_population: pd.DataFrame | None = None,
+    cpa_expression_by_population: pd.DataFrame | None = None,
+    pas_quantification_by_population: pd.DataFrame | None = None,
+    population_metadata: pd.DataFrame | None = None,
+    population_column: str = "population",
+    add_missing_genes: bool = False,
+) -> list[HeteroData]:
+    """Consolidate a pre-assembled prior graph across multiple populations/clusters.
+
+    Returns one validated `HeteroData` per population, preserving per-population
+    observation edges, APA metrics, and regulator/CPA expression.
+    """
+    pop_names: list[str] = []
+    if populations is not None:
+        pop_names = [str(p) for p in populations]
+    else:
+        for df in (
+            population_metadata,
+            gene_expression_by_population,
+            regulator_abundance_by_population,
+            cpa_expression_by_population,
+            pas_quantification_by_population,
+        ):
+            if df is not None and len(df) > 0 and population_column in df.columns:
+                for val in df[population_column].astype(str).tolist():
+                    if val not in pop_names:
+                        pop_names.append(val)
+    if not pop_names:
+        pop_names = ["cohort_population"]
+
+    def _slice_pop(df: pd.DataFrame | None, pop: str) -> pd.DataFrame | None:
+        if df is None or len(df) == 0:
+            return None
+        if population_column not in df.columns:
+            return df
+        sub = df[df[population_column].astype(str) == pop]
+        return sub if len(sub) > 0 else None
+
+    consolidated: list[HeteroData] = []
+    for pop in pop_names:
+        consolidated.append(
+            consolidate_prior_with_scpolaseq(
+                prior_graph,
+                gene_expression_by_population=_slice_pop(gene_expression_by_population, pop),
+                regulator_abundance_by_population=_slice_pop(regulator_abundance_by_population, pop),
+                cpa_expression_by_population=_slice_pop(cpa_expression_by_population, pop),
+                pas_quantification_by_population=_slice_pop(pas_quantification_by_population, pop),
+                population_metadata=_slice_pop(population_metadata, pop),
+                population_name=pop,
+                add_missing_genes=add_missing_genes,
+            )
+        )
+    return consolidated
+
+
+def _resolve_gene_symbol(identifier: str, existing_symbols: Sequence[str]) -> str | None:
+    """Resolve `identifier` to an existing gene symbol in `existing_symbols` using orthologs."""
+    token = str(identifier).strip()
+    if token in existing_symbols:
+        return token
+    for fn in (to_human_symbol, to_mouse_symbol):
+        cand = fn(token)
+        if cand is not None and cand in existing_symbols:
+            return cand
+    target_h = to_human_symbol(token)
+    if target_h is not None:
+        for existing in existing_symbols:
+            if to_human_symbol(existing) == target_h:
+                return existing
+    return None
+
+
+def _append_edge_row(
+    store: Any,
+    src: int,
+    dst: int,
+    attr: list[float],
+    missing: list[bool],
+    tier_name: str,
+) -> None:
+    new_edge = torch.tensor([[src], [dst]], dtype=torch.long)
+    new_attr = torch.tensor([attr], dtype=torch.float32)
+    new_miss = torch.tensor([missing], dtype=torch.bool)
+    tier_id = EVIDENCE_TIER_TO_ID[tier_name]
+    new_tier = torch.tensor([tier_id], dtype=torch.long)
+    was_empty = store.edge_index.numel() == 0
+
+    if was_empty:
+        store.edge_index = new_edge
+        store.edge_attr = new_attr
+        store.edge_attr_missing_mask = new_miss
+        store.evidence_tier_id = new_tier
+    else:
+        store.edge_index = torch.cat([store.edge_index, new_edge], dim=1)
+        store.edge_attr = torch.cat([store.edge_attr, new_attr], dim=0)
+        store.edge_attr_missing_mask = torch.cat([store.edge_attr_missing_mask, new_miss], dim=0)
+        store.evidence_tier_id = torch.cat([store.evidence_tier_id, new_tier], dim=0)
+
+    if hasattr(store, "is_candidate_only"):
+        is_cand = getattr(store, "edge_category", None) == "inferred_candidate"
+        new_cand = torch.tensor([is_cand], dtype=torch.bool, device=store.edge_index.device)
+        if was_empty or store.is_candidate_only.numel() == 0:
+            store.is_candidate_only = new_cand
+        else:
+            store.is_candidate_only = torch.cat([store.is_candidate_only, new_cand], dim=0)
+
+    labels = getattr(store, "evidence_tier_labels", None)
+    if labels is not None:
+        labels.append(tier_name)
+
+
+def _append_gene_node(graph: HeteroData, gene_symbol: str) -> int:
+    """Append a new gene node and default population/CPA edges to `graph`."""
+    gene_store = graph["gene"]
+    new_idx = int(gene_store.x.shape[0])
+    new_x = torch.tensor([[0.0, 0.0, 0.0, 0.5, 0.0, 0.0]], dtype=torch.float32)
+    new_miss = torch.ones((1, 6), dtype=torch.bool)
+    gene_store.x = torch.cat([gene_store.x, new_x], dim=0) if gene_store.x.numel() > 0 else new_x
+    gene_store.x_missing_mask = (
+        torch.cat([gene_store.x_missing_mask, new_miss], dim=0)
+        if gene_store.x_missing_mask.numel() > 0
+        else new_miss
+    )
+    gene_store.node_ids = list(getattr(gene_store, "node_ids", [])) + [f"gene:{gene_symbol}"]
+    gene_store.gene_symbols = list(getattr(gene_store, "gene_symbols", [])) + [gene_symbol]
+
+    if ("population", "expresses_gene", "gene") in graph.edge_types:
+        _append_edge_row(
+            graph[("population", "expresses_gene", "gene")],
+            0,
+            new_idx,
+            [1.0, 0.0, 0.10, 1.0],
+            [True, True, False, False],
+            "prior_only",
+        )
+    if ("gene", "rev_expresses_gene", "population") in graph.edge_types:
+        _append_edge_row(
+            graph[("gene", "rev_expresses_gene", "population")],
+            new_idx,
+            0,
+            [1.0, 0.0, 0.10, 1.0],
+            [True, True, False, False],
+            "prior_only",
+        )
+
+    if "cpa_factor" in graph.node_types and graph["cpa_factor"].x.shape[0] > 0:
+        n_cpa = int(graph["cpa_factor"].x.shape[0])
+        for c_idx in range(n_cpa):
+            if ("cpa_factor", "modulates_apa", "gene") in graph.edge_types:
+                _append_edge_row(
+                    graph[("cpa_factor", "modulates_apa", "gene")],
+                    c_idx,
+                    new_idx,
+                    [1.0, 1.0, 0.85, 0.0, 0.0],
+                    [False, False, False, True, False],
+                    "curated_literature_and_correlation",
+                )
+            if ("gene", "rev_modulates_apa", "cpa_factor") in graph.edge_types:
+                _append_edge_row(
+                    graph[("gene", "rev_modulates_apa", "cpa_factor")],
+                    new_idx,
+                    c_idx,
+                    [1.0, 1.0, 0.85, 0.0, 0.0],
+                    [False, False, False, True, False],
+                    "curated_literature_and_correlation",
+                )
+    return new_idx
 
 
 def _update_population_observation_edges(
