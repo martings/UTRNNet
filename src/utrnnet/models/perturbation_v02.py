@@ -91,12 +91,13 @@ def _edge_prior_weight(estore: Any) -> torch.Tensor:
     em = estore.edge_attr_missing_mask
     n_e = int(estore.edge_index.shape[1])
     if n_e == 0:
-        return torch.zeros((0,), dtype=torch.float32)
-    prior = torch.where(~em[:, 0], ea[:, 0], torch.full((n_e,), 0.5, dtype=ea.dtype))
+        return torch.zeros((0,), dtype=torch.float32, device=ea.device)
+    half = torch.full((n_e,), 0.5, dtype=ea.dtype, device=ea.device)
+    prior = torch.where(~em[:, 0], ea[:, 0], half)
     if ea.shape[1] > 2:
-        ev = torch.where(~em[:, 2], ea[:, 2], torch.full((n_e,), 0.5, dtype=ea.dtype))
+        ev = torch.where(~em[:, 2], ea[:, 2], half)
     else:
-        ev = torch.full((n_e,), 0.5, dtype=ea.dtype)
+        ev = half
     return torch.clamp(prior * ev, min=0.05, max=1.0).to(torch.float32)
 
 
@@ -820,18 +821,21 @@ class UTRNNetV02PerturbationModel(nn.Module):
         sc = scaffold if scaffold is not None else batch.scaffold_graph
         if sc is None:
             raise ValueError("A `scaffold` HeteroData graph must be provided or attached to `batch`.")
-        pert_dosage = build_perturbation_dosage(batch.regulator_dosage, sc, perturbations, mode=mode)
+        dev = next(self.parameters()).device
+        sc_dev = sc.clone().to(dev)
+        base_reg = batch.regulator_dosage.to(dev)
+        pert_dosage = build_perturbation_dosage(base_reg, sc_dev, perturbations, mode=mode)
         return self.forward(
-            sc,
-            batch.state_vectors,
-            batch.regulator_dosage,
+            sc_dev,
+            batch.state_vectors.to(dev),
+            base_reg,
             pert_dosage,
-            batch.pas_to_gene_idx,
-            batch.pas_relative_pos,
-            batch.pas_rank_pos,
-            batch.pas_site_class,
-            pas_reliable_mask=batch.pas_reliable_mask,
-            total_umi_per_sample=batch.total_umi_per_sample,
+            batch.pas_to_gene_idx.to(dev),
+            batch.pas_relative_pos.to(dev),
+            batch.pas_rank_pos.to(dev),
+            batch.pas_site_class.to(dev),
+            pas_reliable_mask=batch.pas_reliable_mask.to(dev) if batch.pas_reliable_mask is not None else None,
+            total_umi_per_sample=batch.total_umi_per_sample.to(dev) if batch.total_umi_per_sample is not None else None,
             use_cached_topology=use_cached_topology,
         )
 

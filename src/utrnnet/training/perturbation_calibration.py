@@ -368,7 +368,7 @@ def _evaluate_training_directional_accuracy(
 ) -> tuple[float, int]:
     """Quick directional sign accuracy over observed regulators on reliable training genes."""
     model.eval()
-    batch = dataset.as_batch(list(range(min(len(dataset), 16)))).to(device)
+    batch = dataset.as_batch(list(range(min(len(dataset), 16))), attach_scaffold=False).to(device)
     v_iv = model.simplex_model._get_v_intrinsic(scaffold, device)
     active_topo = topo if topo is not None else extract_cis_region_topology(scaffold, pas_to_gene_idx=batch.pas_to_gene_idx)
     sym_to_idxs: dict[str, list[int]] = {}
@@ -462,7 +462,7 @@ def calibrate_perturbation_model(
             scaffold_graph=scaffold,
         )
     model = model.to(dev)
-    scaffold_dev = scaffold.to(dev)
+    scaffold_dev = scaffold.clone().to(dev)
     topo = extract_cis_region_topology(scaffold, pas_to_gene_idx=train_dataset.pas_to_gene_idx)
 
     if cfg.freeze_simplex:
