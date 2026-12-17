@@ -19,14 +19,14 @@ dependencies = [
     "PyYAML>=6",
     "plotly>=5",
     "matplotlib>=3.7",
-    "torch>=2.0",
+    "torch>=2.0,<2.16",
     "torch-geometric>=2.4",
     "pyarrow>=25.0.1",
 ]
 
 [project.optional-dependencies]
 test = ["pytest>=8"]
-gnn = ["torch>=2.0", "torch-geometric>=2.4"]
+gnn = ["torch>=2.0,<2.16", "torch-geometric>=2.4"]
 
 [project.scripts]
 utrnet = "scpolaseq_utrnet.cli:main"
