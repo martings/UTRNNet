@@ -154,14 +154,24 @@ def from_utrnet_directory(
     *,
     include_reverse_edges: bool = True,
     strip_expression_from_candidate_edges: bool = False,
+    require_manifest: bool = False,
+    verify_checksums: bool = True,
+    _skip_upstream_validation: bool = False,
 ) -> HeteroData:
     """Convert a UTRNet gene output directory of CSV tables into a `cell-regulatory-state/v0.1` `HeteroData` graph.
+
+    When a `graph_contract.json` manifest is present directly in `gene_dir` or under
+    `gene_dir / "utrnet-graph-v0.1"`, or when `require_manifest=True`, the upstream bundle is
+    validated (exact inventory, metadata cross-checks, and optional SHA-256 verification) **before**
+    reading any CSV table, and tables are loaded strictly from the verified bundle directory.
+    Legacy CSV-only directories with no manifest remain readable when `require_manifest=False`.
 
     Parameters
     ----------
     gene_dir : Path | str
         Directory containing `apa_profiles.csv`, `utr_isoforms.csv`, `regulatory_sites.csv`,
-        `regulator_abundance.csv`, `interaction_scores.csv`, and `pas_sites.csv`.
+        `regulator_abundance.csv`, `interaction_scores.csv`, and `pas_sites.csv`, or a
+        `utrnet-graph-v0.1` bundle directory / parent output directory containing one.
     population : str | None
         Optional single curated population name (`celltype_corrected`). If `None`, builds a
         multi-population regulatory state graph across all populations in `apa_profiles.csv`.
@@ -170,8 +180,38 @@ def from_utrnet_directory(
     strip_expression_from_candidate_edges : bool
         If True, zeroes out `interaction_score` on candidate edges and marks it missing so only
         expression-free sequence/accessibility/evidence priors remain on candidate edges.
+    require_manifest : bool
+        If True, requires and verifies a `utrnet-graph/v0.1` `graph_contract.json` manifest.
+    verify_checksums : bool
+        If True, verifies byte sizes and SHA-256 checksums for all manifest-listed assets.
     """
-    gene_dir = Path(gene_dir)
+    source_dir = Path(gene_dir)
+    if not _skip_upstream_validation:
+        direct_manifest = source_dir / "graph_contract.json"
+        child_manifest = source_dir / "utrnet-graph-v0.1" / "graph_contract.json"
+        manifest_present = (
+            direct_manifest.exists()
+            or direct_manifest.is_symlink()
+            or child_manifest.exists()
+            or child_manifest.is_symlink()
+        )
+        if require_manifest or manifest_present:
+            from utrnnet.contracts.utrnet_graph_v0_1 import (
+                _resolve_bundle_layout,
+                validate_utrnet_upstream_directory,
+            )
+
+            validate_utrnet_upstream_directory(
+                source_dir,
+                raise_on_error=True,
+                require_manifest=True,
+                verify_checksums=verify_checksums,
+            )
+            gene_dir = _resolve_bundle_layout(source_dir)[0]
+        else:
+            gene_dir = source_dir
+    else:
+        gene_dir = source_dir
     profiles = pd.read_csv(gene_dir / "apa_profiles.csv")
     isoforms = pd.read_csv(gene_dir / "utr_isoforms.csv")
     reg_sites = pd.read_csv(gene_dir / "regulatory_sites.csv")

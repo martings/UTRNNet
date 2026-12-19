@@ -707,18 +707,70 @@ class FactorizedMammaryDataset(Dataset):
             pas_id_to_rc = dict(zip(pas_df["pas_id"].astype(str), pas_df["region_class"].astype(str)))
             pas_id_to_gene = dict(zip(pas_df["pas_id"].astype(str), pas_df["ensembl_id_mouse"].astype(str)))
 
-            gene_ids = [str(g) for g in scaffold_graph["gene"].node_ids]
+            def _extract_ensembl_ids(store: Any, prefix: str) -> list[str]:
+                if hasattr(store, "ensembl_ids_mouse") and len(store.ensembl_ids_mouse) == store.num_nodes:
+                    return [str(x) for x in store.ensembl_ids_mouse]
+                return [str(x).removeprefix(prefix) for x in store.node_ids]
+
+            gene_ids = _extract_ensembl_ids(scaffold_graph["gene"], "gene:")
             gene_to_local = {g: i for i, g in enumerate(gene_ids)}
-            pas_ids = [str(p) for p in scaffold_graph["pas"].node_ids]
-            pas_bundle_idx = np.array([pas_id_to_idx[p] for p in pas_ids], dtype=np.int64)
-            pas_to_gene_idx = np.array([gene_to_local[pas_id_to_gene[p]] for p in pas_ids], dtype=np.int64)
-            pas_relative_pos = np.array([pas_id_to_rel[p] for p in pas_ids], dtype=np.float32)
+            pas_store = scaffold_graph["pas"]
+            pas_ids = [str(p) for p in pas_store.node_ids]
+            pas_bundle_idx = np.array([pas_id_to_idx.get(p, -1) for p in pas_ids], dtype=np.int64)
+
+            sc_p2g = (
+                pas_store.pas_to_gene_idx.detach().cpu().numpy().astype(np.int64)
+                if hasattr(pas_store, "pas_to_gene_idx") and len(pas_store.pas_to_gene_idx) == len(pas_ids)
+                else None
+            )
+            sc_rel = (
+                pas_store.relative_coord_norm.detach().cpu().numpy().astype(np.float32)
+                if hasattr(pas_store, "relative_coord_norm") and len(pas_store.relative_coord_norm) == len(pas_ids)
+                else None
+            )
+            sc_cls = (
+                pas_store.pas_site_class.detach().cpu().numpy().astype(np.int64)
+                if hasattr(pas_store, "pas_site_class") and len(pas_store.pas_site_class) == len(pas_ids)
+                else None
+            )
+
+            p2g_list: list[int] = []
+            rel_list: list[float] = []
+            cls_list: list[int] = []
+            for i, p in enumerate(pas_ids):
+                g_raw = pas_id_to_gene.get(p)
+                if g_raw is not None and g_raw in gene_to_local:
+                    p2g_list.append(gene_to_local[g_raw])
+                elif sc_p2g is not None and 0 <= int(sc_p2g[i]) < len(gene_ids):
+                    p2g_list.append(int(sc_p2g[i]))
+                else:
+                    prefix_gene = p.split(":", 1)[0].removeprefix("gene:")
+                    if prefix_gene not in gene_to_local:
+                        raise KeyError(f"PAS {p!r} cannot be mapped to any gene node in scaffold.")
+                    p2g_list.append(gene_to_local[prefix_gene])
+
+                if p in pas_id_to_rel:
+                    rel_list.append(float(pas_id_to_rel[p]))
+                elif sc_rel is not None:
+                    rel_list.append(float(sc_rel[i]))
+                else:
+                    rel_list.append(0.5)
+
+                if p in pas_id_to_rc:
+                    cls_list.append(int(PAS_REGION_CLASS_TO_ID.get(pas_id_to_rc[p], 3)))
+                elif sc_cls is not None:
+                    cls_list.append(int(sc_cls[i]))
+                else:
+                    cls_list.append(3)
+
+            pas_to_gene_idx = np.array(p2g_list, dtype=np.int64)
+            pas_relative_pos = np.array(rel_list, dtype=np.float32)
             pas_rank_pos = _compute_rank_pos(pas_to_gene_idx, pas_relative_pos)
-            pas_site_class = np.array([PAS_REGION_CLASS_TO_ID.get(pas_id_to_rc[p], 3) for p in pas_ids], dtype=np.int64)
+            pas_site_class = np.array(cls_list, dtype=np.int64)
             gene_holdout_split = [gene_id_to_split.get(g, "train") for g in gene_ids]
-            reg_ensembl_ids = [str(r) for r in scaffold_graph["regulator"].node_ids]
+            reg_ensembl_ids = _extract_ensembl_ids(scaffold_graph["regulator"], "regulator:")
             if "cpa_factor" in scaffold_graph.node_types and len(scaffold_graph["cpa_factor"].node_ids) > 0:
-                reg_ensembl_ids += [str(c) for c in scaffold_graph["cpa_factor"].node_ids]
+                reg_ensembl_ids += _extract_ensembl_ids(scaffold_graph["cpa_factor"], "cpa:")
 
         # Align active-gene CSR columns
         gene_index_payload = json.loads((bdir / "matrices" / "cell_by_gene_counts_index.json").read_text())
@@ -798,8 +850,13 @@ class FactorizedMammaryDataset(Dataset):
         epoch_idx = np.clip(meta_df["epoch_idx"].to_numpy(dtype=np.int64), 0, N_EPOCHS - 1)
         state_mat[np.arange(n_samples), len(TRAJECTORY_STATE_COLS) + 1 + epoch_idx] = 1.0
 
-        # Slice CSR matrices efficiently by row and column
-        pas_sub = pas_csr[row_indices, :][:, pas_bundle_idx].toarray().astype(np.float32)
+        # Slice CSR matrices efficiently by row and column; unmapped fallback PAS stay 0 & unreliable
+        valid_pas_pos = pas_bundle_idx >= 0
+        pas_sub = np.zeros((n_samples, len(pas_bundle_idx)), dtype=np.float32)
+        if np.any(valid_pas_pos):
+            pas_sub[:, valid_pas_pos] = (
+                pas_csr[row_indices, :][:, pas_bundle_idx[valid_pas_pos]].toarray().astype(np.float32)
+            )
         gene_sub = gene_csr[row_indices, :][:, gene_bundle_cols].toarray().astype(np.float32)
         total_umi = np.maximum(meta_df[total_umi_col].to_numpy(dtype=np.float32), 1.0)
         gene_log1p_cp10k = np.log1p(gene_sub / total_umi[:, None] * 1e4).astype(np.float32)
@@ -820,13 +877,16 @@ class FactorizedMammaryDataset(Dataset):
         active_reg_set = {r for r, obs in zip(reg_ensembl_ids, reg_observed_mask) if obs}
         overlapping_reg_gene_mask = np.array([g in active_reg_set for g in gene_ids], dtype=bool)
 
-        if resolution == "metacell":
-            pas_reliable = pas_mask_csr[row_indices, :][:, pas_bundle_idx].toarray().astype(bool)
-        else:
-            r_plus = pas_mask_factored["row_plus_reliable"][row_indices][:, None]
-            r_minus = pas_mask_factored["row_minus_reliable"][row_indices][:, None]
-            c_plus = pas_mask_factored["col_strand_is_plus"][pas_bundle_idx][None, :]
-            pas_reliable = (r_plus & c_plus) | (r_minus & (~c_plus))
+        pas_reliable = np.zeros((n_samples, len(pas_bundle_idx)), dtype=bool)
+        if np.any(valid_pas_pos):
+            valid_pas_cols = pas_bundle_idx[valid_pas_pos]
+            if resolution == "metacell":
+                pas_reliable[:, valid_pas_pos] = pas_mask_csr[row_indices, :][:, valid_pas_cols].toarray().astype(bool)
+            else:
+                r_plus = pas_mask_factored["row_plus_reliable"][row_indices][:, None]
+                r_minus = pas_mask_factored["row_minus_reliable"][row_indices][:, None]
+                c_plus = pas_mask_factored["col_strand_is_plus"][valid_pas_cols][None, :]
+                pas_reliable[:, valid_pas_pos] = (r_plus & c_plus) | (r_minus & (~c_plus))
 
         if split_strategy == "gene" and split != "all":
             g_mask_1d = np.array([s == split for s in gene_holdout_split], dtype=bool)
@@ -862,6 +922,7 @@ class FactorizedMammaryDataset(Dataset):
                 "regulator_ensembl_ids": reg_ensembl_ids,
                 "overlapping_reg_gene_mask": overlapping_reg_gene_mask.tolist(),
                 "reg_observed_mask": reg_observed_mask.tolist(),
+                "n_fallback_pas_unmapped": int((~valid_pas_pos).sum()),
             },
         )
 

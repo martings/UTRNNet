@@ -1,5 +1,12 @@
 """Models for UTRNNet: baselines, v0.1 hetero GNN, and v0.2 factorized simplex & UTR-abundance models."""
 from .baseline import TrivialNonGraphBaseline
+from .coupled_counterfactual import (
+    COUPLED_VALIDATION_STAGE,
+    CoupledCounterfactualStep,
+    CoupledCounterfactualTrajectory,
+    CoupledLongitudinalPerturbationRollout,
+    simulate_coupled_longitudinal_perturbation,
+)
 from .hetero_gnn import (
     PerturbationConditionedHead,
     TypedHeteroMessagePassingLayer,
@@ -48,7 +55,11 @@ from .simplex_field import (
 __all__ = [
     "BIOPHYSICAL_CHANNEL_NAMES",
     "BiophysicalPerturbationHead",
+    "COUPLED_VALIDATION_STAGE",
     "CisRegionTopology",
+    "CoupledCounterfactualStep",
+    "CoupledCounterfactualTrajectory",
+    "CoupledLongitudinalPerturbationRollout",
     "CoupledStateRegulatorVelocity",
     "EpochTransportCoupling",
     "FactorizedFiLMMessagePassing",
@@ -83,4 +94,5 @@ __all__ = [
     "extract_cis_region_topology",
     "extract_cis_regulator_pas_incidence",
     "find_regulator_indices",
+    "simulate_coupled_longitudinal_perturbation",
 ]

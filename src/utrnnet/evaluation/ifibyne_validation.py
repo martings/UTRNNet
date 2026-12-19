@@ -97,12 +97,19 @@ class IFIBYNEValidationReport:
     all_gates_passed: bool
     checkpoint_path: str | None = None
     anti_leakage_heldout_genes: tuple[str, ...] = ()
+    validation_stage: str = "mechanistic_prior_consistency"
+    biological_acceptance_notice: str = (
+        "Evaluates mechanistic propagation of v_intrinsic and cis-topology priors; "
+        "independent empirical perturbation outcomes are required for biological acceptance."
+    )
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "all_gates_passed": self.all_gates_passed,
             "checkpoint_path": self.checkpoint_path,
             "anti_leakage_heldout_genes": list(self.anti_leakage_heldout_genes),
+            "validation_stage": self.validation_stage,
+            "biological_acceptance_notice": self.biological_acceptance_notice,
             "gate1": asdict(self.gate1),
             "gate2": asdict(self.gate2),
             "gate3": asdict(self.gate3),
