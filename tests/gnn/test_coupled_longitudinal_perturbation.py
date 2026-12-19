@@ -469,3 +469,159 @@ def test_zero_target_leakage_and_cpu_scaffold_preservation(coupled_fixture):
         finally:
             pert_model.to("cpu")
             vf_model.to("cpu")
+
+
+def test_non_finite_interventions_and_invalid_dt_rejected_without_side_effects(coupled_fixture):
+    """NaN, infinities, booleans, invalid mode, and bad dt raise ValueError before cloning or flipping model state."""
+    scaffold, _, vf_model, pert_model, anchor_batch = coupled_fixture
+    coupled = CoupledLongitudinalPerturbationRollout(vf_model, pert_model)
+
+    # Warm up once so simplex incidence cache IDs are populated and verify rejected calls do not clear them.
+    valid_traj = coupled.rollout(scaffold, anchor_batch, epoch_sequence=(5, 6, 7), perturbations={})
+    vf_cache_before = vf_model.field.simplex_model._cached_scaffold_id
+    pert_cache_before = pert_model.simplex_model._cached_scaffold_id
+
+    bad_dosages = (
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        np.nan,
+        np.inf,
+        -np.inf,
+        True,
+        False,
+        np.bool_(True),
+    )
+    bad_dts = (
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        0.0,
+        -0.5,
+        True,
+        False,
+    )
+
+    def _forbid_clone(self, *args, **kwargs):  # pragma: no cover - test fails if reached
+        raise AssertionError("scaffold.clone must not be called before intervention validation.")
+
+    vf_model.train()
+    pert_model.eval()
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(HeteroData, "clone", _forbid_clone)
+
+            for mode in ("multiplier", "delta"):
+                for bad_val in bad_dosages:
+                    with pytest.raises(ValueError, match="ZFP36"):
+                        coupled.rollout(
+                            scaffold,
+                            anchor_batch,
+                            epoch_sequence=(5, 6, 7),
+                            perturbations={"ZFP36": bad_val},
+                            mode=mode,
+                        )
+                    assert vf_model.training is True
+                    assert pert_model.training is False
+                    _assert_heterodata_on_cpu(scaffold)
+                    _assert_batch_on_cpu(anchor_batch)
+
+                    with pytest.raises(ValueError, match="ZFP36"):
+                        coupled(
+                            scaffold,
+                            anchor_batch,
+                            epoch_sequence=(5, 6, 7),
+                            perturbations={"ZFP36": bad_val},
+                            mode=mode,
+                        )
+                    with pytest.raises(ValueError, match="ZFP36"):
+                        simulate_coupled_longitudinal_perturbation(
+                            vf_model,
+                            pert_model,
+                            scaffold,
+                            anchor_batch,
+                            epoch_sequence=(5, 6, 7),
+                            perturbations={"ZFP36": bad_val},
+                            mode=mode,
+                        )
+
+            for bad_dt in bad_dts:
+                with pytest.raises(ValueError, match="dt"):
+                    coupled.rollout(
+                        scaffold,
+                        anchor_batch,
+                        epoch_sequence=(5, 6, 7),
+                        perturbations={"ZFP36": 0.0},
+                        dt=bad_dt,
+                    )
+                with pytest.raises(ValueError, match="dt"):
+                    simulate_coupled_longitudinal_perturbation(
+                        vf_model,
+                        pert_model,
+                        scaffold,
+                        anchor_batch,
+                        epoch_sequence=(5, 6, 7),
+                        perturbations={"ZFP36": 0.0},
+                        dt=bad_dt,
+                    )
+
+            for bad_mode in ("override", "invalid"):
+                with pytest.raises(ValueError, match="mode"):
+                    coupled.rollout(
+                        scaffold,
+                        anchor_batch,
+                        epoch_sequence=(5, 6, 7),
+                        perturbations={"ZFP36": 0.0},
+                        mode=bad_mode,
+                    )
+                with pytest.raises(ValueError, match="mode"):
+                    simulate_coupled_longitudinal_perturbation(
+                        vf_model,
+                        pert_model,
+                        scaffold,
+                        anchor_batch,
+                        epoch_sequence=(5, 6, 7),
+                        perturbations={"ZFP36": 0.0},
+                        mode=bad_mode,
+                    )
+
+            # Confirm dataclass constructor also rejects non-finite interventions and bad dt.
+            with pytest.raises(ValueError, match="ZFP36"):
+                CoupledCounterfactualTrajectory(
+                    epoch_sequence=(5, 6, 7),
+                    steps=valid_traj.steps,
+                    perturbation_spec={"ZFP36": float("nan")},
+                    mode="multiplier",
+                )
+            with pytest.raises(ValueError, match="dt"):
+                CoupledCounterfactualTrajectory(
+                    epoch_sequence=(5, 6, 7),
+                    steps=valid_traj.steps,
+                    dt=float("inf"),
+                )
+
+        assert vf_model.training is True
+        assert pert_model.training is False
+        assert vf_model.field.simplex_model._cached_scaffold_id == vf_cache_before
+        assert pert_model.simplex_model._cached_scaffold_id == pert_cache_before
+        _assert_heterodata_on_cpu(scaffold)
+        _assert_batch_on_cpu(anchor_batch)
+
+        # Also guard the opposite mixed training-mode polarity and finite float64 values overflowing float32.
+        vf_model.eval()
+        pert_model.train()
+        with pytest.raises(ValueError, match="Non-finite perturbed regulator dosage"):
+            coupled.rollout(
+                scaffold,
+                anchor_batch,
+                epoch_sequence=(5, 6, 7),
+                perturbations={"ZFP36": 1e308},
+                mode="delta",
+            )
+        assert vf_model.training is False
+        assert pert_model.training is True
+        _assert_heterodata_on_cpu(scaffold)
+        _assert_batch_on_cpu(anchor_batch)
+    finally:
+        vf_model.eval()
+        pert_model.eval()

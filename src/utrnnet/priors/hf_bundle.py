@@ -232,7 +232,36 @@ def _is_nonneg_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
-def _resolve_safe_asset_path(rel_path: Any, bundle_root: Path) -> Path:
+def _is_commit_sha(value: str) -> bool:
+    return isinstance(value, str) and len(value) == 40 and all(ch in _HEX_CHARS for ch in value)
+
+
+def _detect_hf_blobs_root(bundle_dir: Path, resolved_root: Path) -> Path | None:
+    """Return the verified sibling `blobs/` directory when `bundle_dir` is an HF Hub snapshot."""
+    abs_dir = Path(os.path.abspath(bundle_dir))
+    if abs_dir.parent.name != "snapshots" or not _is_commit_sha(abs_dir.name):
+        return None
+    repo_dir = abs_dir.parent.parent
+    if not repo_dir.name.startswith("models--"):
+        return None
+    if abs_dir.is_symlink() or abs_dir.parent.is_symlink() or repo_dir.is_symlink():
+        return None
+    blobs_candidate = repo_dir / "blobs"
+    if blobs_candidate.is_symlink() or not blobs_candidate.is_dir():
+        return None
+    resolved_repo = repo_dir.resolve()
+    resolved_blobs = blobs_candidate.resolve()
+    if not resolved_root.is_relative_to(resolved_repo) or not resolved_blobs.is_relative_to(resolved_repo):
+        return None
+    return resolved_blobs
+
+
+def _resolve_safe_asset_path(
+    rel_path: Any,
+    bundle_root: Path,
+    *,
+    allowed_blobs_root: Path | None = None,
+) -> Path:
     if not isinstance(rel_path, str) or not rel_path or rel_path.strip() != rel_path:
         raise ValueError(f"Manifest file path must be a non-empty relative string, got {rel_path!r}")
     if "\\" in rel_path or "\x00" in rel_path:
@@ -243,9 +272,11 @@ def _resolve_safe_asset_path(rel_path: Any, bundle_root: Path) -> Path:
     if not posix.parts or rel_path in (".", "./") or ":" in posix.parts[0]:
         raise ValueError(f"Unsafe manifest relative path rejected: {rel_path!r}")
     resolved = (bundle_root / posix).resolve()
-    if not resolved.is_relative_to(bundle_root):
-        raise ValueError(f"Manifest path escapes bundle root {bundle_root}: {rel_path!r}")
-    return resolved
+    if resolved.is_relative_to(bundle_root):
+        return resolved
+    if allowed_blobs_root is not None and resolved.is_relative_to(allowed_blobs_root):
+        return resolved
+    raise ValueError(f"Manifest path escapes bundle root {bundle_root}: {rel_path!r}")
 
 
 def _normalize_species(species: str) -> str:
@@ -370,7 +401,13 @@ def verify_prior_bundle_manifest(
     if not bundle_root.exists() or not bundle_root.is_dir():
         raise FileNotFoundError(f"Prior bundle directory does not exist: {bundle_root}")
 
-    manifest_path = bundle_root / "manifest.json"
+    resolved_root = bundle_root.resolve()
+    blobs_root = _detect_hf_blobs_root(bundle_root, resolved_root)
+    manifest_path = _resolve_safe_asset_path(
+        "manifest.json",
+        resolved_root,
+        allowed_blobs_root=blobs_root,
+    )
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Missing bundle manifest: {manifest_path}")
 
@@ -398,11 +435,14 @@ def verify_prior_bundle_manifest(
     if not isinstance(files_obj, dict) or not files_obj:
         raise ValueError("Bundle manifest 'files' must be a non-empty mapping")
 
-    resolved_root = bundle_root.resolve()
     required_str_fields = ("role", "evidence_basis", "redistribution_terms")
     validated_entries: list[tuple[str, Path, dict[str, Any]]] = []
     for rel_path, entry in files_obj.items():
-        target = _resolve_safe_asset_path(rel_path, resolved_root)
+        target = _resolve_safe_asset_path(
+            rel_path,
+            resolved_root,
+            allowed_blobs_root=blobs_root,
+        )
         if not isinstance(entry, dict):
             raise ValueError(f"Manifest entry for {rel_path!r} must be a dictionary")
         for req_field in required_str_fields:
@@ -451,6 +491,82 @@ def _default_cache_root() -> Path:
     if env_dir:
         return Path(env_dir)
     return Path.home() / ".cache" / "utrnnet" / "priors"
+
+
+def _hf_repo_cache_dir(cache_root: Path, repo_id: str) -> Path:
+    return cache_root / f"models--{repo_id.replace('/', '--')}"
+
+
+def _resolve_hf_cached_snapshot(cache_root: Path, repo_id: str, revision: str) -> Path | None:
+    """Resolve an immutable HF Hub snapshot directory (`models--org--repo/snapshots/<sha>`)."""
+    repo_dir = _hf_repo_cache_dir(cache_root, repo_id)
+    if not repo_dir.is_dir() or repo_dir.is_symlink():
+        return None
+    snapshots_dir = repo_dir / "snapshots"
+    if not snapshots_dir.is_dir() or snapshots_dir.is_symlink():
+        return None
+    resolved_snapshots = snapshots_dir.resolve()
+
+    commit_candidates: list[str] = []
+    if _is_commit_sha(revision):
+        commit_candidates.append(revision)
+        if revision.lower() != revision:
+            commit_candidates.append(revision.lower())
+    else:
+        refs_dir = repo_dir / "refs"
+        if refs_dir.is_dir() and not refs_dir.is_symlink():
+            ref_file = refs_dir / revision
+            if ref_file.is_symlink():
+                raise ValueError(f"Unsafe symlinked ref file rejected: {ref_file}")
+            if ref_file.is_file():
+                resolved_refs = refs_dir.resolve()
+                if not ref_file.resolve().is_relative_to(resolved_refs):
+                    raise ValueError(f"Ref file escapes HF refs directory: {ref_file}")
+                commit_sha = ref_file.read_text(encoding="utf-8").strip()
+                if not _is_commit_sha(commit_sha):
+                    raise ValueError(
+                        f"Cached ref {revision!r} in {ref_file} does not contain a valid 40-char commit SHA: "
+                        f"{commit_sha!r}"
+                    )
+                commit_candidates.append(commit_sha)
+
+    for commit_sha in commit_candidates:
+        snap_dir = snapshots_dir / commit_sha
+        if snap_dir.is_symlink() or not snap_dir.is_dir():
+            continue
+        if not snap_dir.resolve().is_relative_to(resolved_snapshots):
+            raise ValueError(f"Snapshot directory escapes HF snapshots root: {snap_dir}")
+        manifest_entry = snap_dir / "manifest.json"
+        if manifest_entry.exists() or manifest_entry.is_symlink():
+            return snap_dir
+    return None
+
+
+def _publish_verified_hf_ref(cache_root: Path, repo_id: str, revision: str, bundle_dir: Path) -> None:
+    """Atomically record `refs/<revision> -> <sha>` after an HF snapshot passes verification."""
+    if _is_commit_sha(revision):
+        return
+    repo_dir = _hf_repo_cache_dir(cache_root, repo_id)
+    snapshots_dir = repo_dir / "snapshots"
+    abs_bundle = Path(os.path.abspath(bundle_dir))
+    if not snapshots_dir.is_dir() or snapshots_dir.is_symlink():
+        return
+    if os.path.abspath(abs_bundle.parent) != os.path.abspath(snapshots_dir):
+        return
+    if not _is_commit_sha(abs_bundle.name):
+        return
+    refs_dir = repo_dir / "refs"
+    if refs_dir.is_symlink():
+        return
+    ref_file = refs_dir / revision
+    if ref_file.exists() or ref_file.is_symlink():
+        return
+    ref_file.parent.mkdir(parents=True, exist_ok=True)
+    if not ref_file.parent.resolve().is_relative_to(refs_dir.resolve()):
+        return
+    tmp_ref = ref_file.with_name(f".{ref_file.name}.{os.getpid()}.tmp")
+    tmp_ref.write_text(f"{abs_bundle.name}\n", encoding="utf-8")
+    os.replace(tmp_ref, ref_file)
 
 
 def _pinned_cache_dir(cache_root: Path, repo_id: str, revision: str) -> Path:
@@ -546,15 +662,21 @@ def load_prior_from_hub(
     rev_clean = _validate_hub_identifier(revision, "revision")
     target_filename = f"preassembled_{species_norm}_prior_graph.pt"
 
+    used_fetcher = False
     if local_bundle_dir is not None:
         bundle_dir = Path(local_bundle_dir)
     else:
         cache_root = Path(cache_dir) if cache_dir is not None else _default_cache_root()
         pinned_dir = _pinned_cache_dir(cache_root, repo_clean, rev_clean)
-        direct_cached = cache_dir is not None and (cache_root / "manifest.json").is_file()
+        hf_cached = _resolve_hf_cached_snapshot(cache_root, repo_clean, rev_clean)
+        direct_cached = cache_dir is not None and (
+            (cache_root / "manifest.json").exists() or (cache_root / "manifest.json").is_symlink()
+        )
 
         if offline:
-            if (pinned_dir / "manifest.json").is_file():
+            if hf_cached is not None:
+                bundle_dir = hf_cached
+            elif (pinned_dir / "manifest.json").exists() or (pinned_dir / "manifest.json").is_symlink():
                 bundle_dir = pinned_dir
             elif direct_cached:
                 bundle_dir = cache_root
@@ -563,6 +685,7 @@ def load_prior_from_hub(
                     f"Offline prior cache not found for {repo_clean}@{rev_clean} under {cache_root}"
                 )
         elif fetcher is not None:
+            used_fetcher = True
             bundle_dir = _invoke_fetcher(
                 fetcher,
                 repo_id=repo_clean,
@@ -572,7 +695,9 @@ def load_prior_from_hub(
                 species=species_norm,
                 filename=target_filename,
             )
-        elif (pinned_dir / "manifest.json").is_file():
+        elif hf_cached is not None:
+            bundle_dir = hf_cached
+        elif (pinned_dir / "manifest.json").exists() or (pinned_dir / "manifest.json").is_symlink():
             bundle_dir = pinned_dir
         elif direct_cached:
             bundle_dir = cache_root
@@ -590,10 +715,23 @@ def load_prior_from_hub(
                 cache_dir=str(cache_root),
                 local_files_only=False,
             )
+            used_fetcher = True
             bundle_dir = Path(snapshot_path)
 
     manifest = verify_prior_bundle_manifest(bundle_dir, verify_checksums=verify_checksums)
     if target_filename not in manifest["files"]:
         raise FileNotFoundError(f"Asset {target_filename!r} is missing from manifest in {bundle_dir}")
 
-    return _load_safe_prior_graph(bundle_dir / target_filename)
+    resolved_root = bundle_dir.resolve()
+    blobs_root = _detect_hf_blobs_root(bundle_dir, resolved_root)
+    target_path = _resolve_safe_asset_path(
+        target_filename,
+        resolved_root,
+        allowed_blobs_root=blobs_root,
+    )
+    graph = _load_safe_prior_graph(target_path)
+
+    if local_bundle_dir is None and used_fetcher and blobs_root is not None:
+        _publish_verified_hf_ref(cache_root, repo_clean, rev_clean, bundle_dir)
+
+    return graph

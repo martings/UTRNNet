@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import subprocess
 import sys
 
 import numpy as np
+import pandas as pd
 import pytest
 import torch
 
@@ -145,6 +147,34 @@ def test_paired_block_bootstrap_ci_higher_is_better_and_edge_cases():
     )
     assert res_med.paired_delta == pytest.approx(0.325)
     assert res_med.p_value < 0.25
+
+    # 6b. Codex P2 #10 six-block median regression: mean deltas are all +33.33, medians are all 0.0
+    m_six = np.tile([100.0, 0.0, 0.0], 6)
+    b_six = np.tile([0.0, 0.0, 0.0], 6)
+    blk_six = np.repeat([f"blk_{i}" for i in range(6)], 3)
+    res_six_two = paired_block_bootstrap_ci(
+        m_six, b_six, blk_six, statistic="median", alternative="two-sided", n_boot=500, seed=13
+    )
+    assert res_six_two.paired_delta == pytest.approx(0.0)
+    assert res_six_two.ci_low == pytest.approx(0.0)
+    assert res_six_two.ci_high == pytest.approx(0.0)
+    assert res_six_two.p_value == pytest.approx(1.0)
+    assert res_six_two.permutation_p_value == pytest.approx(1.0)
+
+    res_six_gt = paired_block_bootstrap_ci(
+        m_six, b_six, blk_six, statistic="median", alternative="greater", n_boot=500, seed=13
+    )
+    assert res_six_gt.p_value == pytest.approx(1.0)
+
+    # 6c. Monte Carlo median block-swap path (B > 12)
+    m_mc = np.tile([100.0, 0.0, 0.0], 14)
+    b_mc = np.tile([0.0, 0.0, 0.0], 14)
+    blk_mc = np.repeat([f"blk_{i:02d}" for i in range(14)], 3)
+    res_mc = paired_block_bootstrap_ci(
+        m_mc, b_mc, blk_mc, statistic="median", alternative="two-sided", n_boot=200, seed=13
+    )
+    assert res_mc.paired_delta == pytest.approx(0.0)
+    assert res_mc.p_value == pytest.approx(1.0)
 
     # 7. Invalid inputs
     with pytest.raises(ValueError, match="Length mismatch"):
@@ -329,8 +359,8 @@ def test_longitudinal_provenance_audit_transductive_vs_strict_and_rollout_separa
     assert "E0->E1->E2" in cmp["closed_loop_rollout_comparison"]
     assert audit_trans.uncertainty_unit_valid is True
 
-    # 2. Strict source-only fit excluding held-out epochs (1, 5)
-    audit_strict = build_longitudinal_provenance_audit(
+    # 2. Fit lists excluding held-out (1, 5) but containing future epochs relative to forecast origin E0 -> transductive
+    audit_future_vs_origin = build_longitudinal_provenance_audit(
         report.to_dict(),
         wot_fit_epochs=[0, 2, 3, 4, 6, 7],
         embedding_fit_epochs=[0, 2, 3, 4, 6, 7],
@@ -338,11 +368,39 @@ def test_longitudinal_provenance_audit_transductive_vs_strict_and_rollout_separa
         held_out_epochs=(1, 5),
         uncertainty_unit="library_block",
     )
+    assert audit_future_vs_origin.overall_regime == "transductive"
+    assert audit_future_vs_origin.is_transductive is True
+    assert audit_future_vs_origin.is_strict_source_forecast is False
+    for uname in ("wot_couplings", "manifold_embeddings", "cellrank2_kernel"):
+        assert audit_future_vs_origin.upstream_inputs[uname].regime == "transductive"
+        assert audit_future_vs_origin.upstream_inputs[uname].overlapping_epochs == []
+        assert audit_future_vs_origin.upstream_inputs[uname].future_epochs_relative_to_origin == [2, 3, 4, 6, 7]
+
+    # 2b. True strict source-only forecast: all fit epochs <= forecast origin E4 and disjoint from held-out E5
+    strict_report = run_longitudinal_field_benchmark(
+        scaffold,
+        full_ds.subset_by_steps(["E0_to_E1", "E1_to_E2", "E2_to_E3"]),
+        full_ds.subset_by_steps(["E4_to_E5"]),
+        config=cfg,
+        split_name="strict_E4_to_E5",
+        held_out_epochs=(5,),
+    )
+    audit_strict = build_longitudinal_provenance_audit(
+        strict_report.to_dict(),
+        wot_fit_epochs=[0, 1, 2, 3, 4],
+        embedding_fit_epochs=[0, 1, 2, 3, 4],
+        cellrank_fit_epochs=[0, 1, 2, 3, 4],
+        held_out_epochs=(5,),
+        uncertainty_unit="library_block",
+        strict=True,
+    )
     assert audit_strict.overall_regime == "strict_source_forecast"
     assert audit_strict.is_strict_source_forecast is True
+    assert audit_strict.is_transductive is False
     for uname in ("wot_couplings", "manifold_embeddings", "cellrank2_kernel"):
         assert audit_strict.upstream_inputs[uname].regime == "strict_source_forecast"
         assert audit_strict.upstream_inputs[uname].overlapping_epochs == []
+        assert audit_strict.upstream_inputs[uname].future_epochs_relative_to_origin == []
 
     # 3. Invalid flat cell uncertainty_unit detection
     audit_bad_unit = build_longitudinal_provenance_audit(
@@ -367,6 +425,78 @@ def test_longitudinal_provenance_audit_transductive_vs_strict_and_rollout_separa
         )
 
 
+def test_longitudinal_provenance_audit_negative_cases():
+    """Codex P1 #5: reject missing provenance, training/held-out overlap, and future-dependent upstream fit epochs."""
+    # 1. Empty report / missing provenance must NOT be labeled strict_source_forecast
+    empty_audit = build_longitudinal_provenance_audit({})
+    assert empty_audit.overall_regime == "unverified_missing_provenance"
+    assert empty_audit.is_strict_source_forecast is False
+    with pytest.raises(ValueError, match="Missing or incomplete longitudinal provenance"):
+        build_longitudinal_provenance_audit({}, strict=True)
+
+    # Missing upstream fit list
+    partial_report = {
+        "train_steps": ["E2_to_E3"],
+        "eval_steps": ["E0_to_E1"],
+        "held_out_epochs": [1],
+        "metrics_by_model": {},
+        "closed_loop_by_model": {},
+    }
+    missing_fit_audit = build_longitudinal_provenance_audit(
+        partial_report,
+        wot_fit_epochs=[0],
+        embedding_fit_epochs=None,
+        cellrank_fit_epochs=[0],
+        held_out_epochs=[1],
+    )
+    assert missing_fit_audit.overall_regime == "unverified_missing_provenance"
+    assert missing_fit_audit.is_strict_source_forecast is False
+    assert missing_fit_audit.upstream_inputs["manifold_embeddings"].regime == "unverified_missing_provenance"
+    with pytest.raises(ValueError, match="manifold_embeddings"):
+        build_longitudinal_provenance_audit(
+            partial_report,
+            wot_fit_epochs=[0],
+            embedding_fit_epochs=None,
+            cellrank_fit_epochs=[0],
+            held_out_epochs=[1],
+            strict=True,
+        )
+
+    # 2. Held-out epoch present in model training transitions MUST raise ValueError
+    leak_report = {
+        "train_steps": ["E0_to_E1"],
+        "eval_steps": ["E0_to_E1"],
+        "held_out_epochs": [1],
+        "metrics_by_model": {},
+        "closed_loop_by_model": {},
+    }
+    with pytest.raises(ValueError, match="leakage violation"):
+        build_longitudinal_provenance_audit(
+            leak_report,
+            wot_fit_epochs=[0],
+            embedding_fit_epochs=[0],
+            cellrank_fit_epochs=[0],
+            held_out_epochs=[1],
+        )
+
+    # 3. Future-dependent upstream fit epoch distinct from scored target (epoch 5 when forecasting E0->E1, held_out=[1])
+    future_audit = build_longitudinal_provenance_audit(
+        partial_report,
+        wot_fit_epochs=[0, 5],
+        embedding_fit_epochs=[0],
+        cellrank_fit_epochs=[0],
+        held_out_epochs=[1],
+    )
+    assert future_audit.overall_regime == "transductive"
+    assert future_audit.is_transductive is True
+    assert future_audit.is_strict_source_forecast is False
+    wot_prov = future_audit.upstream_inputs["wot_couplings"]
+    assert wot_prov.regime == "transductive"
+    assert wot_prov.overlapping_epochs == []
+    assert wot_prov.future_epochs_relative_to_origin == [5]
+    assert wot_prov.future_epochs_by_eval_step == {"E0_to_E1": [5]}
+
+
 def test_deepthought_cli_synthetic_smoke_inprocess_and_subprocess(tmp_path: Path):
     """End-to-end test of scripts/run_utrnnet_v02_deepthought.py via in-process main() and subprocess."""
     out_inproc = tmp_path / "inproc_out"
@@ -381,10 +511,27 @@ def test_deepthought_cli_synthetic_smoke_inprocess_and_subprocess(tmp_path: Path
     assert md_path.is_file() and md_path.stat().st_size > 0
 
     payload = json.loads(json_path.read_text(encoding="utf-8"))
+    md_text = md_path.read_text(encoding="utf-8")
     assert payload["stages_completed"] == [0, 1, 2, 3]
+    assert payload["run_mode"] == "synthetic_smoke"
+    assert payload["mode"] == "synthetic_smoke"
+    assert "RUN MODE: `synthetic_smoke`" in md_text
+    assert "runner_git_revision" in payload
+    assert payload["phase2_producer_revision"] == "unknown"
+    assert "stage_peak_cuda_bytes" in payload
+    assert "stage_1/tier_a/replicate" in payload["split_membership_hashes"]
+    assert "stage_2/held_out_E1_E5_interpolation" in payload["split_membership_hashes"]
+    assert "stage_3/perturbation" in payload["split_membership_hashes"]
+    assert len(payload["split_membership_hashes"]["stage_1/tier_a/replicate"]["train_sample_ids_sha256"]) == 64
     assert payload["stage_0_phase2_replay"]["checksum_verification"]["passed"] is True
+    assert payload["stage_0_phase2_replay"]["checksum_verification"]["verification_status"] == "fully_verified"
     assert "tier_a/replicate" in payload["stage_1_simplex_benchmark"]["runs"]
     assert "paired_block_bootstrap_comparisons" in payload["stage_1_simplex_benchmark"]["runs"]["tier_a/replicate"]
+    # Absent chromosome metadata on synthetic gene split must report unavailable instead of mislabeling genes
+    gene_ci = payload["stage_1_simplex_benchmark"]["runs"]["tier_a/gene"]["paired_block_bootstrap_comparisons"]["zero_delta"]
+    assert gene_ci["status"] == "unavailable"
+    assert gene_ci["block_unit"] == "unavailable"
+    assert gene_ci["metrics"]["jsd"]["ci"] is None
     assert "held_out_E1_E5_interpolation" in payload["stage_2_longitudinal_field"]["runs"]
     assert payload["stage_3_perturbation_and_tahoe"]["validation_stage"] == "mechanistic_prior_consistency"
     assert payload["stage_3_perturbation_and_tahoe"]["calibration_result"]["checkpoint_reload_verified"] is True
@@ -460,3 +607,245 @@ def test_deepthought_cli_synthetic_smoke_cuda_peak_memory(tmp_path: Path):
     assert payload["peak_cuda_bytes_by_stage"]["stage_1"] > 0
     assert payload["peak_cuda_bytes_by_stage"]["stage_2"] > 0
     assert payload["peak_cuda_bytes_by_stage"]["stage_3"] > 0
+    assert payload["stage_peak_cuda_bytes"]["stage_1"] == payload["peak_cuda_bytes_by_stage"]["stage_1"]
+
+
+def _make_minimal_bundle(bundle_dir: Path, *, include_stage1_placeholders: bool = True, producer_commit: str | None = None) -> tuple[Path, Path]:
+    """Create a minimal checksum-valid bundle for CLI preflight regression tests."""
+    (bundle_dir / "priors").mkdir(parents=True, exist_ok=True)
+    scaffold, _ = build_synthetic_mammary_cohort(n_genes=4, n_train=8, n_val=4, n_test=4, seed=23)
+    sc_path = bundle_dir / "priors" / "mammary_static_scaffold_graph.pt"
+    torch.save(scaffold, sc_path)
+
+    tracked_files: list[Path] = [sc_path]
+    if include_stage1_placeholders:
+        for rel in (
+            "catalogs/genes_catalog_mm10.parquet",
+            "catalogs/pas_catalog_22lib_consensus.parquet",
+            "matrices/cell_by_gene_counts_index.json",
+            "matrices/metacell_by_pas_counts.npz",
+            "matrices/metacell_by_gene_counts.npz",
+            "matrices/metacell_by_pas_reliable_mask.npz",
+            "metadata/cell_metadata.parquet",
+            "metadata/metacell_metadata.parquet",
+        ):
+            fp = bundle_dir / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_bytes(f"placeholder:{rel}\n".encode("utf-8"))
+            tracked_files.append(fp)
+
+    sc_sha = hashlib.sha256(sc_path.read_bytes()).hexdigest()
+    manifest_obj: dict[str, object] = {
+        "schema_version": "test-bundle/v0.2",
+        "genome_assembly": "GRCm38",
+        "gene_annotation": "GENCODE_vM25",
+        "artifacts": [{"path": "priors/mammary_static_scaffold_graph.pt", "sha256": sc_sha}],
+    }
+    if producer_commit is not None:
+        manifest_obj["producer_git_revision"] = producer_commit
+    man_path = bundle_dir / "manifest.json"
+    man_path.write_text(json.dumps(manifest_obj, indent=2) + "\n", encoding="utf-8")
+    tracked_files.append(man_path)
+
+    lines = []
+    for fp in sorted(tracked_files):
+        rel = fp.relative_to(bundle_dir).as_posix()
+        sha = hashlib.sha256(fp.read_bytes()).hexdigest()
+        lines.append(f"{sha}  {rel}")
+    (bundle_dir / "checksums.sha256").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return bundle_dir, sc_path
+
+
+def test_deepthought_cli_preflight_gates_training(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Codex P1 #4: training stages must never be invoked on missing, malformed, corrupt, or unverified bundles."""
+    called = {"stage_1": False, "stage_2": False, "stage_3": False, "bench": False}
+
+    def _fail_s1(*args, **kwargs):
+        called["stage_1"] = True
+        raise AssertionError("_run_stage_1 should not have been called")
+
+    def _fail_s2(*args, **kwargs):
+        called["stage_2"] = True
+        raise AssertionError("_run_stage_2 should not have been called")
+
+    def _fail_s3(*args, **kwargs):
+        called["stage_3"] = True
+        raise AssertionError("_run_stage_3 should not have been called")
+
+    def _fail_bench(*args, **kwargs):
+        called["bench"] = True
+        raise AssertionError("run_v02_simplex_benchmark should not have been called")
+
+    monkeypatch.setattr(deepthought_cli, "_run_stage_1", _fail_s1)
+    monkeypatch.setattr(deepthought_cli, "_run_stage_2", _fail_s2)
+    monkeypatch.setattr(deepthought_cli, "_run_stage_3", _fail_s3)
+    monkeypatch.setattr(deepthought_cli, "run_v02_simplex_benchmark", _fail_bench)
+
+    # 1. Missing checksums.sha256
+    b_missing, _ = _make_minimal_bundle(tmp_path / "b_missing")
+    (b_missing / "checksums.sha256").unlink()
+    with pytest.raises(RuntimeError, match="missing checksum manifest"):
+        deepthought_cli.main(["--bundle-dir", str(b_missing), "--stages", "1", "--output-dir", str(tmp_path / "o1"), "--device", "cpu"])
+    assert not any(called.values())
+
+    # 2. Malformed checksums.sha256
+    b_malformed, _ = _make_minimal_bundle(tmp_path / "b_malformed")
+    with (b_malformed / "checksums.sha256").open("a", encoding="utf-8") as fh:
+        fh.write("NOT_A_VALID_SHA  matrices/metacell_by_pas_counts.npz\n")
+    with pytest.raises(RuntimeError, match="malformed"):
+        deepthought_cli.main(["--bundle-dir", str(b_malformed), "--stages", "1", "--output-dir", str(tmp_path / "o2"), "--device", "cpu"])
+    assert not any(called.values())
+
+    # 3. --stages 1 with corrupt consumed matrix (no Stage 0 requested)
+    b_corrupt, _ = _make_minimal_bundle(tmp_path / "b_corrupt")
+    (b_corrupt / "matrices" / "metacell_by_pas_counts.npz").write_bytes(b"corrupted_bytes")
+    with pytest.raises(RuntimeError, match="checksum verification failed"):
+        deepthought_cli.main(["--bundle-dir", str(b_corrupt), "--stages", "1", "--output-dir", str(tmp_path / "o3"), "--device", "cpu"])
+    assert not any(called.values())
+
+    # 4. --stages 0,1 when Phase 2 replay reports scaffold checksum mismatch
+    b_mismatch, _ = _make_minimal_bundle(tmp_path / "b_mismatch", producer_commit="abc123producer")
+    orig_replay = deepthought_cli.build_and_verify_phase2_replay_manifest
+
+    def _bad_replay(*args, **kwargs):
+        kw = dict(kwargs)
+        kw["verify_via_phase3_loader"] = False
+        rep = orig_replay(*args, **kw)
+        return replace(rep, scaffold_checksum_verified=False)
+
+    monkeypatch.setattr(deepthought_cli, "build_and_verify_phase2_replay_manifest", _bad_replay)
+    with pytest.raises(RuntimeError, match="scaffold checksum verification"):
+        deepthought_cli.main(["--bundle-dir", str(b_mismatch), "--stages", "0,1", "--output-dir", str(tmp_path / "o4"), "--device", "cpu"])
+    assert not any(called.values())
+    monkeypatch.setattr(deepthought_cli, "build_and_verify_phase2_replay_manifest", orig_replay)
+
+    # 5. Explicit unverified external scaffold path
+    b_ext, sc_ext = _make_minimal_bundle(tmp_path / "b_ext")
+    external_sc = tmp_path / "untracked_custom_scaffold.pt"
+    shutil.copy2(sc_ext, external_sc)
+    with pytest.raises(RuntimeError, match="explicit --scaffold-path"):
+        deepthought_cli.main(
+            [
+                "--bundle-dir",
+                str(b_ext),
+                "--scaffold-path",
+                str(external_sc),
+                "--stages",
+                "1",
+                "--output-dir",
+                str(tmp_path / "o5"),
+                "--device",
+                "cpu",
+            ]
+        )
+    assert not any(called.values())
+
+    # 6. Tracked large file skipped without --verify-all-checksums blocks training (--stages 1)
+    #    and reports partial diagnostic status (passed=False) for --stages 0
+    b_large, sc_large = _make_minimal_bundle(tmp_path / "b_large", producer_commit="feedfaceproducer")
+    big_file = b_large / "matrices" / "big_tracked_matrix.npz"
+    big_file.write_bytes(b"X" * (sc_large.stat().st_size + 5000))
+    big_sha = hashlib.sha256(big_file.read_bytes()).hexdigest()
+    with (b_large / "checksums.sha256").open("a", encoding="utf-8") as fh:
+        fh.write(f"{big_sha}  matrices/big_tracked_matrix.npz\n")
+
+    orig_max = deepthought_cli.DEFAULT_MAX_CHECKSUM_BYTES
+    monkeypatch.setattr(deepthought_cli, "DEFAULT_MAX_CHECKSUM_BYTES", sc_large.stat().st_size + 100)
+    with pytest.raises(RuntimeError, match="tracked large file"):
+        deepthought_cli.main(["--bundle-dir", str(b_large), "--stages", "1", "--output-dir", str(tmp_path / "o6"), "--device", "cpu"])
+    assert not any(called.values())
+
+    # Diagnostics-only Stage 0 succeeds only with explicit partial status (NOT passed=True)
+    def _mock_replay_ok(*args, **kwargs):
+        kw = dict(kwargs)
+        kw["verify_via_phase3_loader"] = False
+        rep = orig_replay(*args, **kw)
+        return replace(rep, scaffold_checksum_verified=True, phase3_loader_verified=False, phase3_loader_status="skipped_partial_bundle")
+
+    b_diag, sc_diag = _make_minimal_bundle(tmp_path / "b_diag", include_stage1_placeholders=False, producer_commit="feedfaceproducer")
+    big_diag = b_diag / "matrices" / "big_tracked_matrix.npz"
+    big_diag.parent.mkdir(parents=True, exist_ok=True)
+    big_diag.write_bytes(b"Y" * (sc_diag.stat().st_size + 5000))
+    big_diag_sha = hashlib.sha256(big_diag.read_bytes()).hexdigest()
+    with (b_diag / "checksums.sha256").open("a", encoding="utf-8") as fh:
+        fh.write(f"{big_diag_sha}  matrices/big_tracked_matrix.npz\n")
+    monkeypatch.setattr(deepthought_cli, "DEFAULT_MAX_CHECKSUM_BYTES", sc_diag.stat().st_size + 100)
+    monkeypatch.setattr(deepthought_cli, "build_and_verify_phase2_replay_manifest", _mock_replay_ok)
+
+    out_diag = tmp_path / "o_diag"
+    rc = deepthought_cli.main(["--bundle-dir", str(b_diag), "--stages", "0", "--output-dir", str(out_diag), "--device", "cpu"])
+    assert rc == 0
+    diag_payload = json.loads((out_diag / "DEEPTHOUGHT_V02_BENCHMARK_REPORT.json").read_text(encoding="utf-8"))
+    chk = diag_payload["stage_0_phase2_replay"]["checksum_verification"]
+    assert chk["verification_status"] == "partial_large_files_skipped"
+    assert chk["fully_verified"] is False
+    assert chk["passed"] is False
+    assert diag_payload["run_mode"] == "empirical_real_bundle"
+    assert diag_payload["phase2_producer_revision"] == "feedfaceproducer"
+    assert diag_payload["phase2_producer_revision"] != diag_payload["runner_git_revision"]
+    assert not any(called.values())
+    monkeypatch.setattr(deepthought_cli, "DEFAULT_MAX_CHECKSUM_BYTES", orig_max)
+
+
+def test_block_resolution_no_heuristics_and_metadata_validation(tmp_path: Path):
+    """Codex P2 #9: unstructured sample IDs and absent chromosome metadata must yield unavailable blocks."""
+    scaffold, ds_map = build_synthetic_mammary_cohort(n_genes=4, n_train=6, n_val=2, n_test=4, seed=31)
+    test_ds = ds_map["test"]
+    test_ds.sample_ids = ["alpha", "beta", "gamma", "delta"]
+    test_ds.metadata.pop("block_ids", None)
+
+    # 1. Unstructured sample IDs without metadata -> unavailable (no string splitting!)
+    blks, unit, src, reason = deepthought_cli._resolve_sample_block_ids(test_ds, bundle_dir=None)
+    assert blks is None
+    assert unit == "unavailable"
+    assert src is None
+    assert reason is not None
+
+    # 2. Validated metacell_metadata.parquet with sample_id column -> library_block
+    bdir = tmp_path / "meta_bundle"
+    (bdir / "metadata").mkdir(parents=True)
+    pd.DataFrame(
+        {"metacell_id": ["alpha", "beta", "gamma", "delta"], "sample_id": ["lib1", "lib1", "lib2", "lib2"]}
+    ).to_parquet(bdir / "metadata" / "metacell_metadata.parquet", index=False)
+    blks_ok, unit_ok, src_ok, reason_ok = deepthought_cli._resolve_sample_block_ids(test_ds, bundle_dir=bdir)
+    assert blks_ok == ["lib1", "lib1", "lib2", "lib2"]
+    assert unit_ok == "library_block"
+    assert src_ok == "metadata/metacell_metadata.parquet:sample_id"
+    assert reason_ok is None
+
+    # 3. Missing/null sample_id in metadata -> unavailable
+    pd.DataFrame(
+        {"metacell_id": ["alpha", "beta", "gamma", "delta"], "sample_id": ["lib1", None, "lib2", "lib2"]}
+    ).to_parquet(bdir / "metadata" / "metacell_metadata.parquet", index=False)
+    blks_null, unit_null, _, _ = deepthought_cli._resolve_sample_block_ids(test_ds, bundle_dir=bdir)
+    assert blks_null is None
+    assert unit_null == "unavailable"
+
+    # 4. Absent chromosome metadata -> unavailable (never label individual genes as chromosome!)
+    eval_cols = np.array([0, 1, 2, 3], dtype=np.int64)
+    g_blks, g_unit, g_src, g_reason = deepthought_cli._resolve_gene_block_ids(scaffold, eval_cols, bundle_dir=None)
+    assert g_blks is None
+    assert g_unit == "unavailable"
+    assert g_src is None
+    assert g_reason is not None
+
+    # 5. Catalog fallback recovers real chromosome metadata when scaffold lacks chroms
+    (bdir / "catalogs").mkdir(parents=True)
+    gids = [str(x).removeprefix("gene:") for x in scaffold["gene"].node_ids]
+    pd.DataFrame({"ensembl_id_mouse": gids, "chrom": ["chr1", "chr1", "chr2", "chr3"]}).to_parquet(
+        bdir / "catalogs" / "genes_catalog_mm10.parquet", index=False
+    )
+    g_blks_cat, g_unit_cat, g_src_cat, g_reason_cat = deepthought_cli._resolve_gene_block_ids(
+        scaffold, eval_cols, bundle_dir=bdir
+    )
+    assert g_blks_cat == ["chr:chr1", "chr:chr1", "chr:chr2", "chr:chr3"]
+    assert g_unit_cat == "chromosome_block"
+    assert g_src_cat == "catalogs/genes_catalog_mm10.parquet:chrom"
+    assert g_reason_cat is None
+
+    # 6. Null/invalid chrom inside scaffold["gene"].chroms -> unavailable
+    sc_bad_chr = scaffold.clone()
+    sc_bad_chr["gene"].chroms = ["chr1", "None", "chr2", "chr3"]
+    g_blks_bad, g_unit_bad, _, _ = deepthought_cli._resolve_gene_block_ids(sc_bad_chr, eval_cols, bundle_dir=None)
+    assert g_blks_bad is None
+    assert g_unit_bad == "unavailable"

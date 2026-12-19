@@ -1,7 +1,7 @@
 """Phase 5 Gate 4: Mammary epithelial Tahoe-100M compatibility guard & synthetic calibration audit."""
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 import json
 from pathlib import Path
@@ -723,6 +723,132 @@ class TahoeGuardedInferenceWrapper:
         return self.predict(*args, **kwargs)
 
 
+_PLACEHOLDER_SHARD_TOKENS = frozenset({"synthetic", "mock", "dummy", "placeholder", "none", "na", "n/a"})
+
+
+def _normalize_unique_nonempty_tuple(values: Sequence[str], *, field_name: str, allow_empty: bool = False) -> tuple[str, ...]:
+    cleaned = tuple(str(v).strip() for v in values)
+    if not cleaned:
+        if allow_empty:
+            return ()
+        raise ValueError(f"{field_name} must be non-empty.")
+    if any(not v for v in cleaned):
+        raise ValueError(f"{field_name} must contain only non-empty strings.")
+    dups = sorted({v for v in cleaned if cleaned.count(v) > 1})
+    if dups:
+        raise ValueError(f"{field_name} contains duplicate entries: {dups}.")
+    return cleaned
+
+
+@dataclass(frozen=True)
+class TahoeSplitManifest:
+    """Frozen split and sample-to-vehicle manifest for observed Tahoe-100M evaluation."""
+
+    tahoe_revision: str
+    shard_ids: tuple[str, ...]
+    train_cell_lines: tuple[str, ...]
+    held_out_cell_lines: tuple[str, ...]
+    treated_to_vehicle: dict[str, str]
+    manifest_id: str = ""
+    normalization_method: str | None = None
+    sample_to_cell_line: dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        rev = str(self.tahoe_revision).strip()
+        if not rev:
+            raise ValueError("TahoeSplitManifest.tahoe_revision must be a non-empty string.")
+        object.__setattr__(self, "tahoe_revision", rev)
+
+        shards = _normalize_unique_nonempty_tuple(self.shard_ids, field_name="TahoeSplitManifest.shard_ids")
+        if any(s.lower() in _PLACEHOLDER_SHARD_TOKENS for s in shards):
+            raise ValueError("TahoeSplitManifest.shard_ids cannot contain placeholder/synthetic tokens.")
+        object.__setattr__(self, "shard_ids", shards)
+
+        train_lines = _normalize_unique_nonempty_tuple(
+            self.train_cell_lines, field_name="TahoeSplitManifest.train_cell_lines", allow_empty=True
+        )
+        held_out_lines = _normalize_unique_nonempty_tuple(
+            self.held_out_cell_lines, field_name="TahoeSplitManifest.held_out_cell_lines"
+        )
+        overlap = sorted(set(train_lines) & set(held_out_lines))
+        if overlap:
+            raise ValueError(
+                f"TahoeSplitManifest train_cell_lines and held_out_cell_lines overlap: {overlap}."
+            )
+        object.__setattr__(self, "train_cell_lines", train_lines)
+        object.__setattr__(self, "held_out_cell_lines", held_out_lines)
+
+        if not isinstance(self.treated_to_vehicle, Mapping) or not self.treated_to_vehicle:
+            raise ValueError("TahoeSplitManifest.treated_to_vehicle must be a non-empty mapping.")
+        t2v: dict[str, str] = {}
+        for k_raw, v_raw in self.treated_to_vehicle.items():
+            k = str(k_raw).strip()
+            v = str(v_raw).strip()
+            if not k or not v:
+                raise ValueError("TahoeSplitManifest.treated_to_vehicle keys and values must be non-empty.")
+            if k in t2v:
+                raise ValueError(f"Duplicate treated sample ID {k!r} in TahoeSplitManifest.treated_to_vehicle.")
+            t2v[k] = v
+        aliased = sorted(set(t2v.keys()) & set(t2v.values()))
+        if aliased:
+            raise ValueError(
+                f"TahoeSplitManifest.treated_to_vehicle has IDs used as both treated and vehicle: {aliased}."
+            )
+        object.__setattr__(self, "treated_to_vehicle", t2v)
+
+        object.__setattr__(self, "manifest_id", str(self.manifest_id).strip())
+        if self.normalization_method is not None:
+            norm = str(self.normalization_method).strip()
+            if not norm:
+                raise ValueError("TahoeSplitManifest.normalization_method must be non-empty when provided.")
+            object.__setattr__(self, "normalization_method", norm)
+
+        if self.sample_to_cell_line:
+            if not isinstance(self.sample_to_cell_line, Mapping):
+                raise ValueError("TahoeSplitManifest.sample_to_cell_line must be a mapping.")
+            s2c: dict[str, str] = {}
+            for k_raw, v_raw in self.sample_to_cell_line.items():
+                k = str(k_raw).strip()
+                v = str(v_raw).strip()
+                if not k or not v:
+                    raise ValueError("TahoeSplitManifest.sample_to_cell_line keys and values must be non-empty.")
+                s2c[k] = v
+            object.__setattr__(self, "sample_to_cell_line", s2c)
+        else:
+            object.__setattr__(self, "sample_to_cell_line", {})
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any]) -> TahoeSplitManifest:
+        if not isinstance(raw, Mapping):
+            raise ValueError("split_manifest must be a TahoeSplitManifest or mapping.")
+        required = ("tahoe_revision", "shard_ids", "train_cell_lines", "held_out_cell_lines", "treated_to_vehicle")
+        missing = [k for k in required if k not in raw or raw[k] is None]
+        if missing:
+            raise ValueError(f"split_manifest mapping missing required keys: {missing}.")
+        return cls(
+            tahoe_revision=raw["tahoe_revision"],
+            shard_ids=tuple(raw["shard_ids"]),
+            train_cell_lines=tuple(raw["train_cell_lines"]),
+            held_out_cell_lines=tuple(raw["held_out_cell_lines"]),
+            treated_to_vehicle=dict(raw["treated_to_vehicle"]),
+            manifest_id=str(raw.get("manifest_id", "")),
+            normalization_method=raw.get("normalization_method"),
+            sample_to_cell_line=dict(raw.get("sample_to_cell_line") or {}),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "manifest_id": self.manifest_id,
+            "tahoe_revision": self.tahoe_revision,
+            "shard_ids": list(self.shard_ids),
+            "train_cell_lines": list(self.train_cell_lines),
+            "held_out_cell_lines": list(self.held_out_cell_lines),
+            "treated_to_vehicle": dict(self.treated_to_vehicle),
+            "normalization_method": self.normalization_method,
+            "sample_to_cell_line": dict(self.sample_to_cell_line),
+        }
+
+
 @dataclass(frozen=True)
 class ObservedTahoeBenchmarkConfig:
     """Explicitly pinned configuration and provenance contract for Tahoe expression transfer."""
@@ -739,6 +865,8 @@ class ObservedTahoeBenchmarkConfig:
     baseline_name: str = "zero_delta"
     n_bootstrap: int = 200
     seed: int = 42
+    split_manifest: TahoeSplitManifest | dict[str, Any] | None = None
+    subset_to_holdout: bool = False
 
 
 @dataclass(frozen=True)
@@ -787,6 +915,10 @@ class ObservedTahoeTransferReport:
     coverage_error_curve: tuple[CoverageErrorPoint, ...]
     unmeasured_modalities: tuple[str, ...] = TAHOE_UNMEASURED_MODALITIES
     epistemic_disclosure: str = ""
+    cell_line_ids: tuple[str, ...] = ()
+    n_input_samples: int = 0
+    n_excluded_out_of_holdout: int = 0
+    split_manifest_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -798,6 +930,10 @@ class ObservedTahoeTransferReport:
             "sample_ids": list(self.sample_ids),
             "vehicle_control_sample_ids": list(self.vehicle_control_sample_ids),
             "held_out_cell_lines": list(self.held_out_cell_lines),
+            "cell_line_ids": list(self.cell_line_ids),
+            "n_input_samples": self.n_input_samples,
+            "n_excluded_out_of_holdout": self.n_excluded_out_of_holdout,
+            "split_manifest_id": self.split_manifest_id,
             "n_samples": self.n_samples,
             "n_genes": self.n_genes,
             "model_mae": self.model_mae,
@@ -824,17 +960,45 @@ class ObservedTahoeTransferReport:
         }
 
 
-_PLACEHOLDER_SHARD_TOKENS = frozenset({"synthetic", "mock", "dummy", "placeholder", "none", "na", "n/a"})
+def _resolve_split_manifest(
+    cfg_manifest: TahoeSplitManifest | Mapping[str, Any] | None,
+    arg_manifest: TahoeSplitManifest | Mapping[str, Any] | None,
+) -> TahoeSplitManifest | None:
+    def _coerce(m: TahoeSplitManifest | Mapping[str, Any] | None) -> TahoeSplitManifest | None:
+        if m is None:
+            return None
+        return m if isinstance(m, TahoeSplitManifest) else TahoeSplitManifest.from_mapping(m)
+
+    cm = _coerce(cfg_manifest)
+    am = _coerce(arg_manifest)
+    if cm is not None and am is not None and cm != am:
+        raise ValueError("Conflicting split_manifest passed in both config and function argument.")
+    return am if am is not None else cm
 
 
 def _validate_and_resolve_observed_tahoe_config(
     config: ObservedTahoeBenchmarkConfig,
     n_samples: int,
     cell_line_ids: Sequence[str] | None,
-) -> tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[float, ...]]:
-    if not str(config.tahoe_revision).strip():
+    *,
+    split_manifest: TahoeSplitManifest | Mapping[str, Any] | None = None,
+    subset_to_holdout: bool | None = None,
+) -> tuple[
+    str,
+    tuple[str, ...],
+    tuple[str, ...],
+    tuple[str, ...],
+    tuple[str, ...],
+    tuple[float, ...],
+    tuple[str, ...] | None,
+    TahoeSplitManifest | None,
+    list[int],
+]:
+    rev = str(config.tahoe_revision).strip()
+    if not rev:
         raise ValueError("config.tahoe_revision must be a non-empty revision string.")
-    if not str(config.normalization_method).strip():
+    norm_method = str(config.normalization_method).strip()
+    if not norm_method:
         raise ValueError("config.normalization_method must be a non-empty string.")
 
     sample_ids = tuple(str(s).strip() for s in config.sample_ids)
@@ -842,6 +1006,9 @@ def _validate_and_resolve_observed_tahoe_config(
         raise ValueError(
             f"config.sample_ids must contain {n_samples} non-empty sample IDs matching the evaluation rows."
         )
+    dup_samples = sorted({s for s in sample_ids if sample_ids.count(s) > 1})
+    if dup_samples:
+        raise ValueError(f"config.sample_ids must contain unique per-row sample IDs; duplicates={dup_samples}.")
 
     vehicle_ids = tuple(str(s).strip() for s in config.vehicle_control_sample_ids)
     if not vehicle_ids or any(not s for s in vehicle_ids):
@@ -852,18 +1019,29 @@ def _validate_and_resolve_observed_tahoe_config(
     held_out = tuple(str(c).strip() for c in config.held_out_cell_lines if str(c).strip())
     if not held_out or len(held_out) != len(config.held_out_cell_lines):
         raise ValueError("config.held_out_cell_lines must be non-empty with valid cell-line IDs.")
-    if cell_line_ids is not None:
-        cl_norm = [str(c).strip() for c in cell_line_ids]
-        if len(cl_norm) != n_samples or any(not c for c in cl_norm):
-            raise ValueError(f"cell_line_ids must have length {n_samples} with non-empty entries.")
-        if not (set(held_out) & set(cl_norm)):
-            raise ValueError("cell_line_ids has zero overlap with config.held_out_cell_lines.")
+    dup_held = sorted({c for c in held_out if held_out.count(c) > 1})
+    if dup_held:
+        raise ValueError(f"config.held_out_cell_lines contains duplicate entries: {dup_held}.")
 
     shard_ids = tuple(str(s).strip() for s in config.shard_ids if str(s).strip())
+    if len(shard_ids) != len(config.shard_ids):
+        raise ValueError("config.shard_ids cannot contain empty strings.")
+
+    manifest = _resolve_split_manifest(config.split_manifest, split_manifest)
+    do_subset = bool(config.subset_to_holdout if subset_to_holdout is None else subset_to_holdout)
+
     if not config.is_synthetic_data:
         if not shard_ids or any(s.lower() in _PLACEHOLDER_SHARD_TOKENS for s in shard_ids):
             raise ValueError(
                 "is_synthetic_data=False requires non-empty real Tahoe shard IDs in config.shard_ids."
+            )
+        if cell_line_ids is None:
+            raise ValueError(
+                "is_synthetic_data=False requires per-row cell_line_ids matching the evaluation rows."
+            )
+        if manifest is None:
+            raise ValueError(
+                "is_synthetic_data=False requires a frozen split_manifest tying revision, shards, splits, and vehicle mappings."
             )
         if config.provenance_tag is None:
             resolved_tag = OBSERVED_TAHOE_TAG
@@ -886,13 +1064,87 @@ def _validate_and_resolve_observed_tahoe_config(
                 raw_tag if SYNTHETIC_CALIBRATION_TAG in raw_tag else f"{SYNTHETIC_CALIBRATION_TAG} {raw_tag}"
             )
 
+    cl_norm: tuple[str, ...] | None = None
+    if cell_line_ids is not None:
+        cl_norm = tuple(str(c).strip() for c in cell_line_ids)
+        if len(cl_norm) != n_samples or any(not c for c in cl_norm):
+            raise ValueError(f"cell_line_ids must have length {n_samples} with non-empty entries.")
+
+    if manifest is not None:
+        if manifest.tahoe_revision != rev:
+            raise ValueError(
+                f"config.tahoe_revision ({rev!r}) does not match frozen split_manifest.tahoe_revision ({manifest.tahoe_revision!r})."
+            )
+        if set(manifest.shard_ids) != set(shard_ids):
+            raise ValueError(
+                f"config.shard_ids ({sorted(set(shard_ids))}) do not match frozen split_manifest.shard_ids ({sorted(set(manifest.shard_ids))})."
+            )
+        if manifest.normalization_method is not None and manifest.normalization_method != norm_method:
+            raise ValueError(
+                f"config.normalization_method ({norm_method!r}) does not match frozen "
+                f"split_manifest.normalization_method ({manifest.normalization_method!r})."
+            )
+        if set(manifest.held_out_cell_lines) != set(held_out):
+            raise ValueError(
+                f"config.held_out_cell_lines ({sorted(held_out)}) do not match frozen "
+                f"split_manifest.held_out_cell_lines ({sorted(manifest.held_out_cell_lines)})."
+            )
+        missing_treated = [sid for sid in sample_ids if sid not in manifest.treated_to_vehicle]
+        if missing_treated:
+            raise ValueError(
+                f"Sample IDs missing from frozen split_manifest.treated_to_vehicle: {missing_treated[:5]} "
+                f"(total {len(missing_treated)})."
+            )
+        expected_per_row = tuple(manifest.treated_to_vehicle[sid] for sid in sample_ids)
+        if len(vehicle_ids) == n_samples:
+            if vehicle_ids != expected_per_row:
+                raise ValueError(
+                    "config.vehicle_control_sample_ids does not match frozen split_manifest.treated_to_vehicle pairing."
+                )
+        elif set(vehicle_ids) != set(expected_per_row):
+            raise ValueError(
+                "config.vehicle_control_sample_ids does not match the vehicle controls mapped in frozen "
+                "split_manifest.treated_to_vehicle."
+            )
+        if manifest.sample_to_cell_line:
+            if cl_norm is None:
+                raise ValueError("cell_line_ids is required when split_manifest.sample_to_cell_line is populated.")
+            mismatched = [
+                (sample_ids[i], cl_norm[i], manifest.sample_to_cell_line.get(sample_ids[i]))
+                for i in range(n_samples)
+                if manifest.sample_to_cell_line.get(sample_ids[i]) != cl_norm[i]
+            ]
+            if mismatched:
+                raise ValueError(
+                    f"cell_line_ids disagree with frozen split_manifest.sample_to_cell_line: {mismatched[:5]}."
+                )
+
+    keep_indices = list(range(n_samples))
+    if cl_norm is not None:
+        holdout_set = set(held_out)
+        if not (holdout_set & set(cl_norm)):
+            raise ValueError("cell_line_ids has zero overlap with config.held_out_cell_lines.")
+        out_of_holdout = [
+            (sample_ids[i], cl_norm[i]) for i in range(n_samples) if cl_norm[i] not in holdout_set
+        ]
+        if out_of_holdout:
+            if not do_subset:
+                raise ValueError(
+                    f"Out-of-holdout rows detected (not in held_out_cell_lines={sorted(holdout_set)}): "
+                    f"{out_of_holdout[:5]} (total {len(out_of_holdout)}). "
+                    "Pass subset_to_holdout=True to consistently filter every aligned input."
+                )
+            keep_indices = [i for i in range(n_samples) if cl_norm[i] in holdout_set]
+            if not keep_indices:
+                raise ValueError("Zero held-out rows remain after subsetting to held_out_cell_lines.")
+
     if not config.dci_thresholds:
         raise ValueError("config.dci_thresholds must be non-empty.")
     thresholds = tuple(sorted(float(t) for t in config.dci_thresholds))
     if any((not np.isfinite(t)) or t < 0.0 or t > 1.0 for t in thresholds):
         raise ValueError("config.dci_thresholds values must be finite floats within [0.0, 1.0].")
 
-    return resolved_tag, sample_ids, vehicle_ids, held_out, shard_ids, thresholds
+    return resolved_tag, sample_ids, vehicle_ids, held_out, shard_ids, thresholds, cl_norm, manifest, keep_indices
 
 
 def _spearman_1d(x: np.ndarray, y: np.ndarray) -> float:
@@ -925,6 +1177,8 @@ def evaluate_observed_tahoe_expression_transfer(
     treated_expression: np.ndarray | None = None,
     vehicle_control_expression: np.ndarray | None = None,
     cell_line_ids: Sequence[str] | None = None,
+    split_manifest: TahoeSplitManifest | Mapping[str, Any] | None = None,
+    subset_to_holdout: bool | None = None,
 ) -> ObservedTahoeTransferReport:
     """Evaluate pinned Tahoe expression-delta transfer with baseline, vehicle alignment, CIs, and DCI curve."""
     if treated_expression is not None or vehicle_control_expression is not None:
@@ -970,9 +1224,39 @@ def evaluate_observed_tahoe_expression_transfer(
         b = np.zeros_like(y, dtype=np.float64)
     z = np.zeros_like(y, dtype=np.float64)
 
-    resolved_tag, sample_ids, vehicle_ids, held_out, shard_ids, thresholds = (
-        _validate_and_resolve_observed_tahoe_config(config, y.shape[0], cell_line_ids)
+    n_input_samples = int(y.shape[0])
+    (
+        resolved_tag,
+        sample_ids,
+        vehicle_ids,
+        held_out,
+        shard_ids,
+        thresholds,
+        cl_norm,
+        manifest,
+        keep_indices,
+    ) = _validate_and_resolve_observed_tahoe_config(
+        config,
+        n_input_samples,
+        cell_line_ids,
+        split_manifest=split_manifest,
+        subset_to_holdout=subset_to_holdout,
     )
+
+    n_excluded = n_input_samples - len(keep_indices)
+    if n_excluded > 0:
+        row_idx = np.asarray(keep_indices, dtype=np.int64)
+        y = y[row_idx]
+        p = p[row_idx]
+        b = b[row_idx]
+        z = z[row_idx]
+        dci = dci[row_idx]
+        sample_ids = tuple(sample_ids[i] for i in keep_indices)
+        cl_norm = tuple(cl_norm[i] for i in keep_indices) if cl_norm is not None else None
+        if len(vehicle_ids) == n_input_samples:
+            vehicle_ids = tuple(vehicle_ids[i] for i in keep_indices)
+        elif manifest is not None:
+            vehicle_ids = tuple(dict.fromkeys(manifest.treated_to_vehicle[sid] for sid in sample_ids))
 
     n_samples, n_genes = int(y.shape[0]), int(y.shape[1])
     sample_mae_model = np.mean(np.abs(y - p), axis=1)
@@ -1092,6 +1376,10 @@ def evaluate_observed_tahoe_expression_transfer(
         coverage_error_curve=tuple(curve),
         unmeasured_modalities=TAHOE_UNMEASURED_MODALITIES,
         epistemic_disclosure=disclosure,
+        cell_line_ids=cl_norm if cl_norm is not None else (),
+        n_input_samples=n_input_samples,
+        n_excluded_out_of_holdout=n_excluded,
+        split_manifest_id=manifest.manifest_id if manifest is not None else "",
     )
 
 
@@ -1109,6 +1397,7 @@ __all__ = [
     "ObservedTahoeTransferReport",
     "TahoeGuardedInferenceResult",
     "TahoeGuardedInferenceWrapper",
+    "TahoeSplitManifest",
     "build_synthetic_mammary_epithelial_reference_profiles",
     "build_synthetic_tahoe_breast_calibration_profiles",
     "evaluate_mammary_tahoe_compatibility",

@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import subprocess
 import sys
 import tempfile
@@ -72,7 +73,89 @@ from utrnnet.training.perturbation_calibration import (
 from utrnnet.training.trainer import resolve_device, set_reproducible_seed
 
 REPORT_VERSION = "utrnnet-deepthought-v0.2-report/v1.0"
-DEFAULT_MAX_CHECKSUM_BYTES = 1_000_000_000  # Skip >1 GB matrices by default unless --verify-all-checksums
+DEFAULT_MAX_CHECKSUM_BYTES = 1_000_000_000  # Skip >1 GB matrices only for diagnostics unless --verify-all-checksums
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_INVALID_META_TOKENS = {"", "nan", "none", "null", "na", "unknown"}
+_SAMPLE_BLOCK_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("replicate_id", "replicate_block"),
+    ("library_id", "library_block"),
+    ("donor_id", "donor_block"),
+    ("sample_group", "sample_group_replicate_block"),
+    ("sample_id", "library_block"),
+)
+_PRODUCER_REVISION_KEYS: tuple[str, ...] = (
+    "producer_git_revision",
+    "producer_revision",
+    "generator_commit",
+    "producer_commit",
+    "git_commit",
+    "created_by_commit",
+    "commit_sha",
+)
+
+
+def _hash_id_list(ids: Sequence[str]) -> str:
+    """Deterministic SHA-256 digest of a sorted unique-preserved ID membership list."""
+    canonical = json.dumps(sorted(str(x) for x in ids), separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _scaffold_gene_ids(scaffold: HeteroData) -> list[str]:
+    g_store = scaffold["gene"]
+    n_genes = int(g_store.x.shape[0])
+    for attr in ("ensembl_ids_mouse", "node_ids"):
+        vals = getattr(g_store, attr, None)
+        if vals is not None and len(vals) == n_genes:
+            return [str(x) for x in vals]
+    return [f"gene_idx:{i}" for i in range(n_genes)]
+
+
+def _extract_revision_from_mapping(payload: Any) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    for key in _PRODUCER_REVISION_KEYS:
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip() and val.strip().lower() not in _INVALID_META_TOKENS:
+            return val.strip()
+    nested = payload.get("provenance")
+    if isinstance(nested, dict):
+        for key in _PRODUCER_REVISION_KEYS:
+            val = nested.get(key)
+            if isinstance(val, str) and val.strip() and val.strip().lower() not in _INVALID_META_TOKENS:
+                return val.strip()
+    return None
+
+
+def _extract_phase2_producer_revision(
+    bundle_dir: Path | None,
+    scaffold_path: Path | None,
+    scaffold: HeteroData | None = None,
+) -> str:
+    """Read Phase 2 producer revision strictly from artifact provenance (never copies runner HEAD)."""
+    if bundle_dir is not None:
+        manifest_path = bundle_dir / "manifest.json"
+        if manifest_path.is_file():
+            try:
+                rev = _extract_revision_from_mapping(json.loads(manifest_path.read_text(encoding="utf-8")))
+                if rev is not None:
+                    return rev
+            except Exception:
+                pass
+    if scaffold_path is not None:
+        meta_cand = Path(str(scaffold_path) + ".meta.json")
+        if meta_cand.is_file():
+            try:
+                rev = _extract_revision_from_mapping(json.loads(meta_cand.read_text(encoding="utf-8")))
+                if rev is not None:
+                    return rev
+            except Exception:
+                pass
+    if scaffold is not None:
+        for key in _PRODUCER_REVISION_KEYS:
+            val = getattr(scaffold, key, None)
+            if isinstance(val, str) and val.strip() and val.strip().lower() not in _INVALID_META_TOKENS:
+                return val.strip()
+    return "unknown"
 
 
 def _sha256_file(path: Path, *, chunk_bytes: int = 8 * 1024 * 1024) -> str:
@@ -225,35 +308,70 @@ def _normalize_split(split_strategy: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _parse_and_validate_checksums_file(checksum_path: Path) -> tuple[dict[str, str], list[str]]:
+    if not checksum_path.is_file():
+        raise RuntimeError(f"Bundle integrity check failed: missing checksum manifest {checksum_path}")
+
+    entries: dict[str, str] = {}
+    malformed: list[str] = []
+    for lineno, raw_line in enumerate(checksum_path.read_text(encoding="utf-8").splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = stripped.split(maxsplit=1)
+        if len(parts) != 2:
+            malformed.append(f"line {lineno}: expected '<sha256> <path>', got {raw_line!r}")
+            continue
+        expected_sha = parts[0].strip().lower()
+        rel_raw = parts[1].strip()
+        if rel_raw.startswith("*"):
+            rel_raw = rel_raw[1:]
+        while rel_raw.startswith("./"):
+            rel_raw = rel_raw[2:]
+        if not _HEX64_RE.match(expected_sha):
+            malformed.append(f"line {lineno}: invalid SHA-256 digest {parts[0]!r}")
+            continue
+        if not rel_raw:
+            malformed.append(f"line {lineno}: empty relative path")
+            continue
+        rel_path_obj = Path(rel_raw)
+        if rel_path_obj.is_absolute() or ".." in rel_path_obj.parts:
+            malformed.append(f"line {lineno}: unsafe path {rel_raw!r}")
+            continue
+        rel = rel_path_obj.as_posix()
+        if rel in entries and entries[rel] != expected_sha:
+            malformed.append(f"line {lineno}: conflicting duplicate digest for {rel!r}")
+            continue
+        entries[rel] = expected_sha
+
+    if malformed:
+        raise RuntimeError(
+            f"Bundle checksum manifest {checksum_path} is malformed ({len(malformed)} error(s)): "
+            f"{malformed[:5]}"
+        )
+    if not entries:
+        raise RuntimeError(f"Bundle checksum manifest {checksum_path} contains zero checksum entries.")
+    return entries, malformed
+
+
 def _verify_bundle_checksums(
     bundle_dir: Path,
     *,
     verify_all: bool = False,
+    required_rel_paths: Sequence[str] = (),
+    allow_partial_for_diagnostics: bool = False,
 ) -> dict[str, Any]:
     checksum_path = bundle_dir / "checksums.sha256"
-    if not checksum_path.is_file():
-        return {
-            "checksums_file_present": False,
-            "verified_count": 0,
-            "skipped_large_files": [],
-            "missing_files": [],
-            "mismatched_files": [],
-            "passed": True,
-        }
+    entries, malformed = _parse_and_validate_checksums_file(checksum_path)
+    req_norm = list(dict.fromkeys(Path(p).as_posix().lstrip("./") for p in required_rel_paths))
+    req_set = set(req_norm)
 
     verified: list[str] = []
     skipped_large: list[dict[str, Any]] = []
     missing: list[str] = []
     mismatched: list[dict[str, str]] = []
 
-    for line in checksum_path.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        parts = stripped.split(maxsplit=1)
-        if len(parts) != 2:
-            continue
-        expected_sha, rel = parts[0].strip(), parts[1].strip().lstrip("*").lstrip("./")
+    for rel, expected_sha in entries.items():
         fpath = bundle_dir / rel
         if not fpath.is_file():
             missing.append(rel)
@@ -268,24 +386,237 @@ def _verify_bundle_checksums(
         else:
             verified.append(rel)
 
-    passed = (len(missing) == 0) and (len(mismatched) == 0)
-    if not passed:
+    verified_set = set(verified)
+    unverified_required = [r for r in req_norm if r not in verified_set]
+    skipped_required = [s["path"] for s in skipped_large if s["path"] in req_set]
+
+    if missing or mismatched:
         raise RuntimeError(
             f"Bundle checksum verification failed in {bundle_dir}: "
             f"missing={missing}, mismatched={mismatched}"
         )
+    if len(verified) == 0:
+        raise RuntimeError(
+            f"Bundle checksum verification failed in {bundle_dir}: verified 0 files "
+            f"(skipped_large={[s['path'] for s in skipped_large]})."
+        )
+    if skipped_required:
+        raise RuntimeError(
+            f"Bundle checksum verification failed in {bundle_dir}: consumed asset(s) exceed "
+            f"{DEFAULT_MAX_CHECKSUM_BYTES} bytes and were not verified: {skipped_required}. "
+            "Pass --verify-all-checksums."
+        )
+    if unverified_required:
+        raise RuntimeError(
+            f"Bundle checksum verification failed in {bundle_dir}: consumed asset(s) are missing "
+            f"or uncovered by checksums.sha256: {unverified_required}."
+        )
+    if skipped_large and not allow_partial_for_diagnostics:
+        skipped_names = [s["path"] for s in skipped_large]
+        raise RuntimeError(
+            f"Bundle integrity gate failed in {bundle_dir}: tracked large file(s) were skipped "
+            f"without --verify-all-checksums: {skipped_names}. "
+            "Training stages require fully verified inputs."
+        )
 
+    fully_verified = len(skipped_large) == 0
+    status = "fully_verified" if fully_verified else "partial_large_files_skipped"
     return {
         "checksums_file_present": True,
         "checksums_file_sha256": _sha256_file(checksum_path),
         "verify_all_checksums": bool(verify_all),
+        "verification_status": status,
+        "fully_verified": fully_verified,
         "verified_count": len(verified),
         "verified_files": verified,
         "skipped_large_files": skipped_large,
         "missing_files": missing,
         "mismatched_files": mismatched,
-        "passed": passed,
+        "malformed_lines": malformed,
+        "unverified_required_files": unverified_required,
+        "passed": fully_verified,
+        "checksum_entries": entries,
     }
+
+
+def _required_bundle_paths_for_stages(
+    bundle_dir: Path,
+    stages: Sequence[int],
+    *,
+    scaffold_path: Path | None,
+    uses_runtime_bundle_scaffold: bool,
+) -> list[str]:
+    req: list[str] = ["manifest.json"]
+    stage_set = set(stages)
+    if stage_set & {1, 2, 3}:
+        req.extend([
+            "catalogs/genes_catalog_mm10.parquet",
+            "catalogs/pas_catalog_22lib_consensus.parquet",
+            "matrices/cell_by_gene_counts_index.json",
+            "matrices/metacell_by_pas_counts.npz",
+            "matrices/metacell_by_gene_counts.npz",
+            "matrices/metacell_by_pas_reliable_mask.npz",
+            "metadata/cell_metadata.parquet",
+            "metadata/metacell_metadata.parquet",
+        ])
+        if uses_runtime_bundle_scaffold:
+            req.append("matrices/cpa_rbp_expression_22lib_17states.tsv")
+    if 2 in stage_set:
+        req.extend([
+            "dynamics/mammary_longitudinal_manifest_v0_2.json",
+            "dynamics/ot_epoch_couplings_8epochs.npz",
+        ])
+        if (bundle_dir / "dynamics" / "cellrank2_transition_matrix.npz").is_file():
+            req.append("dynamics/cellrank2_transition_matrix.npz")
+    if scaffold_path is not None:
+        try:
+            rel_sc = scaffold_path.resolve().relative_to(bundle_dir.resolve()).as_posix()
+            req.append(rel_sc)
+        except ValueError:
+            pass
+    return list(dict.fromkeys(req))
+
+
+def _verify_scaffold_and_manifest(
+    bundle_dir: Path,
+    scaffold_path: Path | None,
+    checksum_entries: dict[str, str],
+    *,
+    explicit_scaffold: bool,
+) -> dict[str, Any]:
+    manifest_path = bundle_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise RuntimeError(f"Bundle integrity check failed: missing manifest.json in {bundle_dir}")
+    try:
+        bundle_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise RuntimeError(f"Bundle integrity check failed: malformed manifest.json in {bundle_dir}: {exc}") from exc
+    if not isinstance(bundle_manifest, dict):
+        raise RuntimeError(f"Bundle integrity check failed: manifest.json in {bundle_dir} must be a JSON object.")
+
+    if scaffold_path is None:
+        return bundle_manifest
+    if not scaffold_path.is_file():
+        raise FileNotFoundError(f"Scaffold file not found at {scaffold_path}")
+
+    try:
+        rel_sc = scaffold_path.resolve().relative_to(bundle_dir.resolve()).as_posix()
+        inside_bundle = True
+    except ValueError:
+        rel_sc = scaffold_path.name
+        inside_bundle = False
+
+    actual_sha = _sha256_file(scaffold_path)
+    expected_from_checksums = checksum_entries.get(rel_sc)
+    expected_from_manifest: str | None = None
+    for art in bundle_manifest.get("artifacts", []):
+        if isinstance(art, dict) and art.get("path") == rel_sc and isinstance(art.get("sha256"), str):
+            expected_from_manifest = art["sha256"].strip().lower()
+            break
+
+    if expected_from_checksums is not None and expected_from_manifest is not None:
+        if expected_from_checksums != expected_from_manifest:
+            raise RuntimeError(
+                f"Manifest/checksum disagreement for scaffold {rel_sc!r}: "
+                f"checksums.sha256={expected_from_checksums}, manifest.json={expected_from_manifest}"
+            )
+    expected_sha = expected_from_checksums or expected_from_manifest
+    if expected_sha is None:
+        kind = "explicit --scaffold-path" if explicit_scaffold else "scaffold"
+        raise RuntimeError(
+            f"Bundle integrity check failed: {kind} {scaffold_path} ({rel_sc!r}, inside_bundle={inside_bundle}) "
+            "is not covered by checksums.sha256 or manifest.json."
+        )
+    if actual_sha != expected_sha:
+        raise RuntimeError(
+            f"Scaffold checksum mismatch for {scaffold_path}: expected={expected_sha}, actual={actual_sha}"
+        )
+    return bundle_manifest
+
+
+def _run_shared_integrity_preflight(
+    *,
+    bundle_dir: Path | None,
+    scaffold_path: Path | None,
+    explicit_scaffold: bool,
+    stages: Sequence[int],
+    tier: str,
+    verify_all_checksums: bool,
+    uses_runtime_bundle_scaffold: bool,
+) -> tuple[dict[str, Any], Any, str]:
+    """Run mandatory shared integrity preflight before dispatching ANY real stage."""
+    if bundle_dir is None or not bundle_dir.is_dir():
+        raise FileNotFoundError(
+            f"Valid --bundle-dir (or MAMMARY_UTRNNET_BUNDLE) is required when not using --synthetic-smoke; "
+            f"got {bundle_dir!r}"
+        )
+    has_training_stage = bool(set(stages) & {1, 2, 3})
+    if explicit_scaffold and (scaffold_path is None or not scaffold_path.is_file()):
+        raise FileNotFoundError(f"Explicit --scaffold-path not found: {scaffold_path!r}")
+    if 0 in stages and (scaffold_path is None or not scaffold_path.is_file()):
+        cand_root = bundle_dir / "mammary_static_scaffold_graph.pt"
+        if not cand_root.is_file():
+            raise FileNotFoundError(
+                f"Stage 0 requires a Phase 2 scaffold file under {bundle_dir} or via --scaffold-path."
+            )
+        scaffold_path = cand_root
+
+    required_paths = _required_bundle_paths_for_stages(
+        bundle_dir,
+        stages,
+        scaffold_path=scaffold_path,
+        uses_runtime_bundle_scaffold=uses_runtime_bundle_scaffold,
+    )
+    checksum_report = _verify_bundle_checksums(
+        bundle_dir,
+        verify_all=verify_all_checksums,
+        required_rel_paths=required_paths,
+        allow_partial_for_diagnostics=(not has_training_stage),
+    )
+    checksum_entries = checksum_report.pop("checksum_entries")
+    _verify_scaffold_and_manifest(
+        bundle_dir,
+        scaffold_path,
+        checksum_entries,
+        explicit_scaffold=explicit_scaffold,
+    )
+
+    producer_rev = _extract_phase2_producer_revision(bundle_dir, scaffold_path)
+    replay = None
+    if scaffold_path is not None and scaffold_path.is_file():
+        replay = build_and_verify_phase2_replay_manifest(
+            bundle_dir,
+            scaffold_path=scaffold_path,
+            generator_commit=producer_rev,
+            tier=tier,
+            verify_via_phase3_loader=True,
+        )
+        if replay.scaffold_checksum_verified is not True:
+            raise RuntimeError(
+                f"Phase 2 replay manifest failed scaffold checksum verification "
+                f"(scaffold_checksum_verified={replay.scaffold_checksum_verified!r}) for {scaffold_path}."
+            )
+        if not replay.schema_valid:
+            raise RuntimeError(
+                f"Phase 2 replay manifest schema validation failed for {scaffold_path}: {replay.schema_errors}"
+            )
+        if replay.phase3_loader_status == "conservation_mismatch":
+            raise RuntimeError(
+                f"Phase 2 replay manifest Phase 3 loader conservation mismatch: {replay.phase3_conservation}"
+            )
+        if has_training_stage and replay.phase3_loader_status != "verified":
+            raise RuntimeError(
+                f"Training stages require verified Phase 3 loader conservation, got "
+                f"phase3_loader_status={replay.phase3_loader_status!r}."
+            )
+
+    if not checksum_report["fully_verified"]:
+        print(
+            f"WARNING: Partial diagnostic verification only ({checksum_report['verification_status']}): "
+            f"skipped_large={[x['path'] for x in checksum_report['skipped_large_files']]}",
+            file=sys.stderr,
+        )
+    return checksum_report, replay, producer_rev
 
 
 def _create_synthetic_bundle_for_smoke(target_dir: Path, seed: int) -> tuple[Path, Path]:
@@ -333,33 +664,59 @@ def _run_stage_0(
     synthetic_smoke: bool,
     verify_all_checksums: bool,
     seed: int,
-    git_commit: str | None,
+    preflight_checksums: dict[str, Any] | None = None,
+    preflight_replay: Any = None,
+    producer_revision: str | None = None,
 ) -> dict[str, Any]:
     stage_dir.mkdir(parents=True, exist_ok=True)
+    replay_path = stage_dir / "phase2_replay_manifest.json"
     if synthetic_smoke:
         syn_dir, syn_scaffold = _create_synthetic_bundle_for_smoke(stage_dir / "_synthetic_bundle", seed=seed)
         eff_bundle = syn_dir
         eff_scaffold = syn_scaffold
+        checksum_report = _verify_bundle_checksums(
+            eff_bundle,
+            verify_all=verify_all_checksums,
+            required_rel_paths=["manifest.json", "priors/mammary_static_scaffold_graph.pt"],
+        )
+        checksum_report.pop("checksum_entries", None)
+        eff_producer_rev = _extract_phase2_producer_revision(eff_bundle, eff_scaffold)
+        replay = build_and_verify_phase2_replay_manifest(
+            eff_bundle,
+            scaffold_path=eff_scaffold,
+            generator_commit=eff_producer_rev,
+            tier=tier,
+            verify_via_phase3_loader=True,
+            output_manifest_path=replay_path,
+        )
+        if replay.scaffold_checksum_verified is not True:
+            raise RuntimeError(
+                f"Synthetic Stage 0 scaffold checksum verification failed: {replay.scaffold_checksum_verified!r}"
+            )
     else:
         if bundle_dir is None or not bundle_dir.is_dir():
             raise FileNotFoundError(
                 f"Valid --bundle-dir (or MAMMARY_UTRNNET_BUNDLE) is required when not using --synthetic-smoke; got {bundle_dir!r}"
             )
-        eff_bundle = bundle_dir
-        eff_scaffold = scaffold_path
+        if preflight_checksums is None or preflight_replay is None:
+            checksum_report, replay, eff_producer_rev = _run_shared_integrity_preflight(
+                bundle_dir=bundle_dir,
+                scaffold_path=scaffold_path,
+                explicit_scaffold=scaffold_path is not None,
+                stages=[0],
+                tier=tier,
+                verify_all_checksums=verify_all_checksums,
+                uses_runtime_bundle_scaffold=False,
+            )
+        else:
+            checksum_report = preflight_checksums
+            replay = preflight_replay
+            eff_producer_rev = producer_revision or _extract_phase2_producer_revision(bundle_dir, scaffold_path)
+        replay_path.write_text(json.dumps(replay.to_dict(), indent=2) + "\n", encoding="utf-8")
 
-    checksum_report = _verify_bundle_checksums(eff_bundle, verify_all=verify_all_checksums)
-    replay_path = stage_dir / "phase2_replay_manifest.json"
-    replay = build_and_verify_phase2_replay_manifest(
-        eff_bundle,
-        scaffold_path=eff_scaffold,
-        generator_commit=git_commit,
-        tier=tier,
-        verify_via_phase3_loader=True,
-        output_manifest_path=replay_path,
-    )
     return {
-        "mode": "synthetic_smoke" if synthetic_smoke else "bundle",
+        "mode": "synthetic_smoke" if synthetic_smoke else "empirical_real_bundle",
+        "phase2_producer_revision": eff_producer_rev,
         "checksum_verification": checksum_report,
         "phase2_replay_manifest": replay.to_dict(),
     }
@@ -544,35 +901,125 @@ def _per_gene_eval_arrays(
     }
 
 
+def _is_valid_meta_token(val: Any) -> bool:
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return False
+    try:
+        if pd.isna(val):
+            return False
+    except (TypeError, ValueError):
+        pass
+    return str(val).strip().lower() not in _INVALID_META_TOKENS
+
+
+def _read_parquet_columns(path: Path) -> list[str]:
+    try:
+        import pyarrow.parquet as pq
+
+        return list(pq.ParquetFile(path).schema_arrow.names)
+    except Exception:
+        return list(pd.read_parquet(path).columns)
+
+
 def _resolve_sample_block_ids(
     dataset: FactorizedMammaryDataset,
     bundle_dir: Path | None,
-) -> list[str]:
-    if "block_ids" in dataset.metadata and len(dataset.metadata["block_ids"]) == len(dataset):
-        return [str(x) for x in dataset.metadata["block_ids"]]
-    if bundle_dir is not None and (bundle_dir / "metadata" / "metacell_metadata.parquet").is_file():
-        mc_df = pd.read_parquet(
-            bundle_dir / "metadata" / "metacell_metadata.parquet",
-            columns=["metacell_id", "library_id"],
+) -> tuple[list[str] | None, str, str | None, str | None]:
+    """Resolve biological replicate/library blocks strictly from validated metadata (no ID splitting)."""
+    sample_ids = [str(s) for s in dataset.sample_ids]
+    if "block_ids" in dataset.metadata and len(dataset.metadata["block_ids"]) == len(sample_ids):
+        raw_blocks = list(dataset.metadata["block_ids"])
+        if sample_ids and all(_is_valid_meta_token(v) for v in raw_blocks):
+            blocks = [str(v).strip() for v in raw_blocks]
+            unit = str(dataset.metadata.get("block_unit") or "metadata_replicate_block")
+            return blocks, unit, "dataset.metadata.block_ids", None
+
+    if bundle_dir is not None:
+        meta_candidates = (
+            ("metadata/metacell_metadata.parquet", "metacell_id"),
+            ("metadata/cell_metadata.parquet", "obs_id"),
         )
-        mc_map = dict(zip(mc_df["metacell_id"].astype(str), mc_df["library_id"].astype(str)))
-        if all(sid in mc_map for sid in dataset.sample_ids):
-            return [mc_map[sid] for sid in dataset.sample_ids]
-    return [sid.rsplit("_", 1)[0] if "_" in sid else sid for sid in dataset.sample_ids]
+        for rel_meta, id_col in meta_candidates:
+            mpath = bundle_dir / rel_meta
+            if not mpath.is_file():
+                continue
+            avail_cols = _read_parquet_columns(mpath)
+            if id_col not in avail_cols:
+                continue
+            for blk_col, unit_label in _SAMPLE_BLOCK_COLUMNS:
+                if blk_col not in avail_cols:
+                    continue
+                df = pd.read_parquet(mpath, columns=[id_col, blk_col])
+                mapping: dict[str, str] = {}
+                conflict = False
+                for raw_id, raw_blk in zip(df[id_col].tolist(), df[blk_col].tolist()):
+                    if not _is_valid_meta_token(raw_id) or not _is_valid_meta_token(raw_blk):
+                        continue
+                    sid = str(raw_id).strip()
+                    bval = str(raw_blk).strip()
+                    if sid in mapping and mapping[sid] != bval:
+                        conflict = True
+                        break
+                    mapping[sid] = bval
+                if conflict:
+                    continue
+                if sample_ids and all(sid in mapping for sid in sample_ids):
+                    return [mapping[sid] for sid in sample_ids], unit_label, f"{rel_meta}:{blk_col}", None
+
+    return (
+        None,
+        "unavailable",
+        None,
+        "No validated replicate/library metadata column covered all test sample_ids without missing values; "
+        "heuristic sample-ID string splitting is disabled.",
+    )
 
 
 def _resolve_gene_block_ids(
     scaffold: HeteroData,
     eval_gene_cols: np.ndarray,
-) -> list[str]:
+    *,
+    bundle_dir: Path | None = None,
+) -> tuple[list[str] | None, str, str | None, str | None]:
+    """Resolve chromosome blocks strictly from validated scaffold or gene catalog metadata."""
     gstore = scaffold["gene"]
+    n_genes = int(gstore.x.shape[0])
+    if len(eval_gene_cols) == 0:
+        return None, "unavailable", None, "No evaluated genes available for chromosome block bootstrap."
+
     chroms = getattr(gstore, "chroms", None)
-    nids = getattr(gstore, "node_ids", None)
-    if chroms is not None and len(chroms) == gstore.x.shape[0]:
-        return [f"chr:{chroms[int(g)]}" for g in eval_gene_cols]
-    if nids is not None and len(nids) == gstore.x.shape[0]:
-        return [f"gene:{nids[int(g)]}" for g in eval_gene_cols]
-    return [f"gene:{int(g)}" for g in eval_gene_cols]
+    if chroms is not None and len(chroms) == n_genes:
+        sel = [chroms[int(g)] for g in eval_gene_cols]
+        if all(_is_valid_meta_token(c) for c in sel):
+            return [f"chr:{str(c).strip()}" for c in sel], "chromosome_block", "scaffold.gene.chroms", None
+
+    if bundle_dir is not None:
+        cat_path = bundle_dir / "catalogs" / "genes_catalog_mm10.parquet"
+        if cat_path.is_file():
+            cols = _read_parquet_columns(cat_path)
+            if "ensembl_id_mouse" in cols and "chrom" in cols:
+                gdf = pd.read_parquet(cat_path, columns=["ensembl_id_mouse", "chrom"])
+                chrom_map: dict[str, str] = {}
+                for raw_ens, raw_chr in zip(gdf["ensembl_id_mouse"].tolist(), gdf["chrom"].tolist()):
+                    if _is_valid_meta_token(raw_ens) and _is_valid_meta_token(raw_chr):
+                        chrom_map[str(raw_ens).strip()] = str(raw_chr).strip()
+                gene_ids = _scaffold_gene_ids(scaffold)
+                eval_gids = [gene_ids[int(g)].removeprefix("gene:") for g in eval_gene_cols]
+                if all(gid in chrom_map for gid in eval_gids):
+                    return (
+                        [f"chr:{chrom_map[gid]}" for gid in eval_gids],
+                        "chromosome_block",
+                        "catalogs/genes_catalog_mm10.parquet:chrom",
+                        None,
+                    )
+
+    return (
+        None,
+        "unavailable",
+        None,
+        "Chromosome metadata is absent or incomplete for evaluated genes; "
+        "individual-gene fallback is not labeled as chromosome blocks.",
+    )
 
 
 def _summarize_pairwise_wins(report_dict: dict[str, Any]) -> dict[str, Any]:
@@ -629,10 +1076,11 @@ def _run_stage_1(
     n_boot: int,
     max_genes: int | None,
     max_samples: int | None,
-) -> tuple[dict[str, Any], int | None]:
+) -> tuple[dict[str, Any], int | None, dict[str, dict[str, Any]]]:
     stage_dir.mkdir(parents=True, exist_ok=True)
+    peak_active = _reset_cuda_peak(dev)
     results_by_cell: dict[str, Any] = {}
-    peak_cuda_max: int | None = None
+    split_hashes_out: dict[str, dict[str, Any]] = {}
 
     base_scaffold: HeteroData | None = None
     if not synthetic_smoke and scaffold_path is not None and scaffold_path.is_file():
@@ -671,6 +1119,7 @@ def _run_stage_1(
                     test_ds.gene_abundance_eval_mask = test_ds.gene_eval_mask.clone()
                 else:
                     test_ds.metadata["block_ids"] = [f"syn_rep_{i % 4}" for i in range(len(test_ds))]
+                    test_ds.metadata["block_unit"] = "synthetic_replicate_block"
             else:
                 if bundle_dir is None:
                     raise FileNotFoundError("--bundle-dir is required for non-smoke Stage 1.")
@@ -717,8 +1166,26 @@ def _run_stage_1(
                 epochs=epochs,
                 batch_size=batch_size,
                 device=str(dev),
-                measure_cuda_peak=True,
+                # Disable mid-stage reset so stage-wide CUDA peak captures full model + all baselines
+                measure_cuda_peak=False,
             )
+
+            all_g_ids = _scaffold_gene_ids(scaffold_cell)
+            tr_g_idx = np.where(train_ds.gene_eval_mask.any(dim=0).cpu().numpy())[0]
+            te_g_idx = np.where(test_ds.gene_eval_mask.any(dim=0).cpu().numpy())[0]
+            tr_gene_ids = [all_g_ids[int(i)] for i in tr_g_idx]
+            te_gene_ids = [all_g_ids[int(i)] for i in te_g_idx]
+            split_hashes = {
+                "train_sample_ids_sha256": _hash_id_list(train_ds.sample_ids),
+                "test_sample_ids_sha256": _hash_id_list(test_ds.sample_ids),
+                "train_gene_ids_sha256": _hash_id_list(tr_gene_ids),
+                "test_gene_ids_sha256": _hash_id_list(te_gene_ids),
+                "n_train_samples": len(train_ds.sample_ids),
+                "n_test_samples": len(test_ds.sample_ids),
+                "n_train_genes": len(tr_gene_ids),
+                "n_test_genes": len(te_gene_ids),
+            }
+            split_hashes_out[f"stage_1/{key}"] = split_hashes
 
             t0 = time.perf_counter()
             with _capture_v02_predictions() as captured:
@@ -730,8 +1197,6 @@ def _run_stage_1(
                     output_dir=cell_dir,
                 )
             elapsed = time.perf_counter() - t0
-            if report.full_model_peak_cuda_bytes is not None:
-                peak_cuda_max = max(peak_cuda_max or 0, int(report.full_model_peak_cuda_bytes))
 
             report_dict = report.to_dict()
             win_summary = _summarize_pairwise_wins(report_dict)
@@ -743,14 +1208,16 @@ def _run_stage_1(
                     eval_g_cols, full_arrs = _per_gene_eval_arrays(
                         test_ds, captured["utrnnet_v02_full"], min_gene_umi=cfg.min_gene_umi_eval
                     )
-                    block_ids = _resolve_gene_block_ids(scaffold_cell, eval_g_cols)
-                    unit_label = "gene_cluster_chromosome_block"
+                    block_ids, unit_label, block_source, block_reason = _resolve_gene_block_ids(
+                        scaffold_cell, eval_g_cols, bundle_dir=None if synthetic_smoke else bundle_dir
+                    )
                 else:
                     full_arrs = _per_sample_eval_arrays(
                         test_ds, captured["utrnnet_v02_full"], min_gene_umi=cfg.min_gene_umi_eval
                     )
-                    block_ids = _resolve_sample_block_ids(test_ds, None if synthetic_smoke else bundle_dir)
-                    unit_label = "biological_replicate_or_library_block"
+                    block_ids, unit_label, block_source, block_reason = _resolve_sample_block_ids(
+                        test_ds, None if synthetic_smoke else bundle_dir
+                    )
 
                 for base_name in (
                     "zero_delta",
@@ -761,6 +1228,29 @@ def _run_stage_1(
                 ):
                     if base_name not in captured:
                         continue
+                    if block_ids is None:
+                        per_metric_ci = {
+                            m_name: {
+                                "status": "unavailable",
+                                "available": False,
+                                "ci": None,
+                                "block_unit": "unavailable",
+                                "n_blocks": 0,
+                                "reason": block_reason,
+                            }
+                            for m_name in ("jsd", "si_mae", "log1p_mu_mse")
+                        }
+                        ci_comparisons[base_name] = {
+                            "status": "unavailable",
+                            "uncertainty_unit": "unavailable",
+                            "block_unit": "unavailable",
+                            "block_source": None,
+                            "n_blocks": 0,
+                            "unavailable_reason": block_reason,
+                            "metrics": per_metric_ci,
+                        }
+                        continue
+
                     if split_strategy == "gene":
                         _, base_arrs = _per_gene_eval_arrays(
                             test_ds, captured[base_name], min_gene_umi=cfg.min_gene_umi_eval
@@ -770,7 +1260,7 @@ def _run_stage_1(
                             test_ds, captured[base_name], min_gene_umi=cfg.min_gene_umi_eval
                         )
 
-                    per_metric_ci: dict[str, Any] = {}
+                    per_metric_ci = {}
                     for m_name in ("jsd", "si_mae", "log1p_mu_mse"):
                         try:
                             ci_res = paired_block_bootstrap_ci(
@@ -783,11 +1273,33 @@ def _run_stage_1(
                                 n_boot=n_boot,
                                 seed=seed,
                             )
-                            per_metric_ci[m_name] = ci_res.to_dict()
+                            entry = ci_res.to_dict()
+                            entry.update(
+                                {
+                                    "status": "available",
+                                    "available": True,
+                                    "block_unit": unit_label,
+                                    "block_source": block_source,
+                                    "ci": [ci_res.ci_low, ci_res.ci_high],
+                                }
+                            )
+                            per_metric_ci[m_name] = entry
                         except ValueError as exc:
-                            per_metric_ci[m_name] = {"available": False, "reason": str(exc)}
+                            per_metric_ci[m_name] = {
+                                "status": "unavailable",
+                                "available": False,
+                                "ci": None,
+                                "block_unit": unit_label,
+                                "n_blocks": 0,
+                                "reason": str(exc),
+                            }
                     ci_comparisons[base_name] = {
+                        "status": "available",
                         "uncertainty_unit": unit_label,
+                        "block_unit": unit_label,
+                        "block_source": block_source,
+                        "n_blocks": len(set(block_ids)),
+                        "unavailable_reason": None,
                         "metrics": per_metric_ci,
                     }
 
@@ -798,12 +1310,23 @@ def _run_stage_1(
                 "n_test_samples": len(test_ds),
                 "n_genes": int(scaffold_cell["gene"].x.shape[0]),
                 "runtime_seconds": round(elapsed, 4),
+                "split_membership_hashes": split_hashes,
                 "benchmark_report": report_dict,
                 "diagnostic_win_summary": win_summary,
                 "paired_block_bootstrap_comparisons": ci_comparisons,
             }
 
-    return {"runs": results_by_cell, "peak_cuda_bytes": peak_cuda_max}, peak_cuda_max
+    stage_peak_bytes = _get_cuda_peak(dev, peak_active)
+    return (
+        {
+            "runs": results_by_cell,
+            "stage_peak_cuda_bytes": stage_peak_bytes,
+            "peak_cuda_bytes": stage_peak_bytes,
+            "split_membership_hashes": split_hashes_out,
+        },
+        stage_peak_bytes,
+        split_hashes_out,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -837,6 +1360,33 @@ def _attach_synthetic_cellrank_kernels(long_ds: LongitudinalPushforwardDataset) 
     )
 
 
+def _longitudinal_split_hashes(
+    scaffold: HeteroData,
+    train_sub: LongitudinalPushforwardDataset,
+    eval_sub: LongitudinalPushforwardDataset,
+) -> dict[str, Any]:
+    g_ids = _scaffold_gene_ids(scaffold)
+    ds_sids = train_sub.dataset.sample_ids
+    tr_steps = sorted(cp.step_id for cp in train_sub.couplings)
+    ev_steps = sorted(cp.step_id for cp in eval_sub.couplings)
+    tr_src = sorted({ds_sids[int(i)] for cp in train_sub.couplings for i in cp.source_indices.tolist()})
+    tr_tgt = sorted({ds_sids[int(i)] for cp in train_sub.couplings for i in cp.target_indices.tolist()})
+    ev_src = sorted({ds_sids[int(i)] for cp in eval_sub.couplings for i in cp.source_indices.tolist()})
+    ev_tgt = sorted({ds_sids[int(i)] for cp in eval_sub.couplings for i in cp.target_indices.tolist()})
+    return {
+        "train_steps": tr_steps,
+        "eval_steps": ev_steps,
+        "train_steps_sha256": _hash_id_list(tr_steps),
+        "eval_steps_sha256": _hash_id_list(ev_steps),
+        "train_source_sample_ids_sha256": _hash_id_list(tr_src),
+        "train_target_sample_ids_sha256": _hash_id_list(tr_tgt),
+        "eval_source_sample_ids_sha256": _hash_id_list(ev_src),
+        "eval_target_sample_ids_sha256": _hash_id_list(ev_tgt),
+        "gene_ids_sha256": _hash_id_list(g_ids),
+        "n_genes": len(g_ids),
+    }
+
+
 def _run_stage_2(
     *,
     bundle_dir: Path | None,
@@ -848,7 +1398,7 @@ def _run_stage_2(
     epochs: int,
     n_permutations: int,
     max_genes: int | None,
-) -> tuple[dict[str, Any], int | None]:
+) -> tuple[dict[str, Any], int | None, dict[str, dict[str, Any]]]:
     stage_dir.mkdir(parents=True, exist_ok=True)
     peak_active = _reset_cuda_peak(dev)
 
@@ -892,15 +1442,20 @@ def _run_stage_2(
     )
 
     runs_out: dict[str, Any] = {}
+    split_hashes_out: dict[str, dict[str, Any]] = {}
     all_fit_epochs = list(range(8))
 
     # 1. Held-out E1/E5 interpolation + closed-loop E0->E1->E2 and E4->E5->E6 rollouts
     interp_dir = stage_dir / "held_out_E1_E5_interpolation"
+    interp_train = full_ds.subset_by_steps(["E3_to_E4"])
+    interp_eval = full_ds.subset_by_steps(["E0_to_E1", "E1_to_E2", "E4_to_E5", "E5_to_E6"])
+    interp_hashes = _longitudinal_split_hashes(scaffold_use, interp_train, interp_eval)
+    split_hashes_out["stage_2/held_out_E1_E5_interpolation"] = interp_hashes
     t0 = time.perf_counter()
     report_interp = run_longitudinal_field_benchmark(
         scaffold_use.clone(),
-        full_ds.subset_by_steps(["E3_to_E4"]),
-        full_ds.subset_by_steps(["E0_to_E1", "E1_to_E2", "E4_to_E5", "E5_to_E6"]),
+        interp_train,
+        interp_eval,
         config=cfg,
         split_name="held_out_E1_E5_interpolation",
         output_dir=interp_dir,
@@ -917,17 +1472,22 @@ def _run_stage_2(
     )
     runs_out["held_out_E1_E5_interpolation"] = {
         "runtime_seconds": round(time.perf_counter() - t0, 4),
+        "split_membership_hashes": interp_hashes,
         "benchmark_report": report_interp.to_dict(),
         "provenance_audit": audit_interp.to_dict(),
     }
 
     # 2. Held-out E6->E7 involution forecast
     inv_dir = stage_dir / "held_out_involution_E6_to_E7"
+    inv_train = full_ds.subset_by_steps([f"E{i}_to_E{i + 1}" for i in range(6)])
+    inv_eval = full_ds.subset_by_steps(["E6_to_E7"])
+    inv_hashes = _longitudinal_split_hashes(scaffold_use, inv_train, inv_eval)
+    split_hashes_out["stage_2/held_out_involution_E6_to_E7"] = inv_hashes
     t1 = time.perf_counter()
     report_inv = run_longitudinal_field_benchmark(
         scaffold_use.clone(),
-        full_ds.subset_by_steps([f"E{i}_to_E{i + 1}" for i in range(6)]),
-        full_ds.subset_by_steps(["E6_to_E7"]),
+        inv_train,
+        inv_eval,
         config=cfg,
         split_name="held_out_involution_E6_to_E7",
         output_dir=inv_dir,
@@ -943,12 +1503,22 @@ def _run_stage_2(
     )
     runs_out["held_out_involution_E6_to_E7"] = {
         "runtime_seconds": round(time.perf_counter() - t1, 4),
+        "split_membership_hashes": inv_hashes,
         "benchmark_report": report_inv.to_dict(),
         "provenance_audit": audit_inv.to_dict(),
     }
 
     peak_bytes = _get_cuda_peak(dev, peak_active)
-    return {"runs": runs_out, "peak_cuda_bytes": peak_bytes}, peak_bytes
+    return (
+        {
+            "runs": runs_out,
+            "stage_peak_cuda_bytes": peak_bytes,
+            "peak_cuda_bytes": peak_bytes,
+            "split_membership_hashes": split_hashes_out,
+        },
+        peak_bytes,
+        split_hashes_out,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -967,7 +1537,7 @@ def _run_stage_3(
     synthetic_smoke: bool,
     epochs: int,
     max_samples: int | None,
-) -> tuple[dict[str, Any], int | None]:
+) -> tuple[dict[str, Any], int | None, dict[str, dict[str, Any]]]:
     stage_dir.mkdir(parents=True, exist_ok=True)
     peak_active = _reset_cuda_peak(dev)
 
@@ -1052,28 +1622,52 @@ def _run_stage_3(
         output_dir=stage_dir / "gate4",
     )
 
+    all_g_ids = _scaffold_gene_ids(scaffold_p)
+    tr_g_idx = np.where(train_ds.gene_eval_mask.any(dim=0).cpu().numpy())[0]
+    te_g_idx = np.where(test_ds.gene_eval_mask.any(dim=0).cpu().numpy())[0]
+    tr_gene_ids = [all_g_ids[int(i)] for i in tr_g_idx]
+    te_gene_ids = [all_g_ids[int(i)] for i in te_g_idx]
+    s3_hashes = {
+        "stage_3/perturbation": {
+            "train_sample_ids_sha256": _hash_id_list(train_ds.sample_ids),
+            "test_sample_ids_sha256": _hash_id_list(test_ds.sample_ids),
+            "train_gene_ids_sha256": _hash_id_list(tr_gene_ids),
+            "test_gene_ids_sha256": _hash_id_list(te_gene_ids),
+            "n_train_samples": len(train_ds.sample_ids),
+            "n_test_samples": len(test_ds.sample_ids),
+            "n_train_genes": len(tr_gene_ids),
+            "n_test_genes": len(te_gene_ids),
+        }
+    }
+
     peak_bytes = _get_cuda_peak(dev, peak_active)
-    return {
-        "validation_stage": "mechanistic_prior_consistency",
-        "calibration_result": {
-            "model_type": cal_res.model_type,
-            "device": cal_res.device,
-            "seed": cal_res.seed,
-            "epochs": cal_res.epochs,
-            "initial_loss": cal_res.initial_loss,
-            "final_loss": cal_res.final_loss,
-            "validation_directional_accuracy": cal_res.validation_directional_accuracy,
-            "n_validation_examples": cal_res.n_validation_examples,
-            "checkpoint_path": cal_res.checkpoint_path,
-            "checkpoint_reload_verified": True,
-        },
-        "ifibyne_validation": {
+    return (
+        {
             "validation_stage": "mechanistic_prior_consistency",
-            **ifibyne_report.to_dict(),
+            "split_membership_hashes": s3_hashes["stage_3/perturbation"],
+            "calibration_result": {
+                "model_type": cal_res.model_type,
+                "device": cal_res.device,
+                "seed": cal_res.seed,
+                "epochs": cal_res.epochs,
+                "initial_loss": cal_res.initial_loss,
+                "final_loss": cal_res.final_loss,
+                "validation_directional_accuracy": cal_res.validation_directional_accuracy,
+                "n_validation_examples": cal_res.n_validation_examples,
+                "checkpoint_path": cal_res.checkpoint_path,
+                "checkpoint_reload_verified": True,
+            },
+            "ifibyne_validation": {
+                "validation_stage": "mechanistic_prior_consistency",
+                **ifibyne_report.to_dict(),
+            },
+            "gate4_tahoe_compatibility": gate4_report.to_dict(),
+            "stage_peak_cuda_bytes": peak_bytes,
+            "peak_cuda_bytes": peak_bytes,
         },
-        "gate4_tahoe_compatibility": gate4_report.to_dict(),
-        "peak_cuda_bytes": peak_bytes,
-    }, peak_bytes
+        peak_bytes,
+        s3_hashes,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1083,7 +1677,7 @@ def _run_stage_3(
 
 def _build_limitations(report_payload: dict[str, Any]) -> list[str]:
     limitations: list[str] = []
-    if report_payload.get("mode") == "synthetic_smoke":
+    if report_payload.get("run_mode", report_payload.get("mode")) == "synthetic_smoke":
         limitations.append(
             "Ran with `--synthetic-smoke`: all metrics reflect compact synthetic cohorts for CI/reproducibility "
             "smoke validation rather than empirical mammary atlas performance."
@@ -1118,40 +1712,51 @@ def _build_limitations(report_payload: dict[str, Any]) -> list[str]:
 def _render_markdown_report(payload: dict[str, Any]) -> str:
     env = payload["environment"]
     git = payload["git"]
+    run_mode = payload.get("run_mode", payload["mode"])
+    banner = (
+        "> **RUN MODE: `synthetic_smoke`** — Compact synthetic cohorts for CI/reproducibility smoke validation only; NOT empirical mammary atlas results."
+        if run_mode == "synthetic_smoke"
+        else "> **RUN MODE: `empirical_real_bundle`** — Executed against integrity-verified real bundle artifacts."
+    )
     lines = [
         "# UTRNNet v0.2 DeepThought Benchmark & Validation Report",
         "",
+        banner,
+        "",
         f"- **Report Version**: `{payload['report_version']}`",
         f"- **Created (UTC)**: `{payload['created_utc']}`",
-        f"- **Mode**: `{payload['mode']}`",
-        f"- **Git Commit**: `{git.get('commit_sha')}` (branch `{git.get('branch')}`)",
+        f"- **Run Mode**: `{run_mode}`",
+        f"- **Runner Git Revision**: `{payload.get('runner_git_revision', git.get('commit_sha'))}` (branch `{git.get('branch')}`)",
+        f"- **Phase 2 Producer Revision**: `{payload.get('phase2_producer_revision', 'unknown')}`",
         f"- **Device**: `{env['resolved_device']}` (CUDA available: `{env['cuda_available']}`, GPU: `{env.get('cuda_device_name')}`)",
         f"- **Python / PyTorch / PyG**: `{env['python_version']}` / `{env['torch_version']}` / `{env['pyg_version']}`",
         f"- **Stages Completed**: `{payload['stages_completed']}`",
         f"- **Total Runtime (s)**: `{payload['runtime_seconds_by_stage'].get('total')}`",
         f"- **Peak CUDA Bytes (Overall)**: `{payload.get('peak_cuda_bytes_overall')}`",
         "",
-        "## Runtime & Peak Memory by Stage",
+        "## Runtime & Stage-Wide Peak Memory",
         "",
-        "| Stage | Runtime (s) | Peak CUDA Bytes |",
+        "| Stage | Runtime (s) | Stage Peak CUDA Bytes |",
         "| --- | ---: | ---: |",
     ]
     for st_key in ("stage_0", "stage_1", "stage_2", "stage_3"):
         rt = payload["runtime_seconds_by_stage"].get(st_key)
-        pk = payload["peak_cuda_bytes_by_stage"].get(st_key)
+        pk = payload.get("stage_peak_cuda_bytes", payload["peak_cuda_bytes_by_stage"]).get(st_key)
         if rt is not None or pk is not None:
             lines.append(f"| `{st_key}` | {rt} | {pk} |")
 
     if "stage_0_phase2_replay" in payload:
         s0 = payload["stage_0_phase2_replay"]
         rep = s0["phase2_replay_manifest"]
+        chk = s0["checksum_verification"]
         lines.extend([
             "",
             "## Stage 0 — Bundle Checksums & Phase 2 Replay Manifest",
             "",
-            f"- **Checksum Verification Passed**: `{s0['checksum_verification']['passed']}` "
-            f"(verified={s0['checksum_verification']['verified_count']}, "
-            f"skipped_large={len(s0['checksum_verification']['skipped_large_files'])})",
+            f"- **Checksum Verification Status**: `{chk.get('verification_status', 'unknown')}` "
+            f"(passed=`{chk['passed']}`, verified={chk['verified_count']}, "
+            f"skipped_large={len(chk['skipped_large_files'])})",
+            f"- **Phase 2 Producer Revision**: `{s0.get('phase2_producer_revision', 'unknown')}`",
             f"- **Scaffold SHA-256**: `{rep['scaffold_sha256']}` (checksum verified: `{rep['scaffold_checksum_verified']}`)",
             f"- **Node Counts**: `{rep['node_counts']}`",
             f"- **Evidence Tier Counts**: `{rep['evidence_tier_counts']}`",
@@ -1165,16 +1770,19 @@ def _render_markdown_report(payload: dict[str, Any]) -> str:
             "",
             "## Stage 1 — Phase 3 Simplex Benchmark & Block Bootstrap CI",
             "",
-            "| Tier / Split | Samples (Train/Test) | Diagnostic Wins | Full JSD | Full SI Pearson | Full Expr MSE |",
-            "| --- | --- | --- | ---: | ---: | ---: |",
+            "| Tier / Split | Samples (Train/Test) | Diagnostic Wins | Full JSD | Full SI Pearson | Full Expr MSE | Bootstrap Block Unit (n_blocks) |",
+            "| --- | --- | --- | ---: | ---: | ---: | --- |",
         ])
         for cell_key, cdata in s1.get("runs", {}).items():
             full_m = cdata["benchmark_report"]["metrics_by_model"]["utrnnet_v02_full"]
             wins = cdata["diagnostic_win_summary"]
+            ci_map = cdata.get("paired_block_bootstrap_comparisons", {})
+            first_ci = next(iter(ci_map.values()), {})
+            blk_desc = f"{first_ci.get('block_unit', 'unavailable')} ({first_ci.get('n_blocks', 0)})"
             lines.append(
                 f"| `{cell_key}` | {cdata['n_train_samples']}/{cdata['n_test_samples']} | "
                 f"{wins['n_wins']}/{wins['n_comparisons']} | "
-                f"{full_m['jsd']:.4f} | {full_m['si_pearson']:.4f} | {full_m['log1p_mu_mse']:.4f} |"
+                f"{full_m['jsd']:.4f} | {full_m['si_pearson']:.4f} | {full_m['log1p_mu_mse']:.4f} | `{blk_desc}` |"
             )
 
     if "stage_2_longitudinal_field" in payload:
@@ -1209,6 +1817,11 @@ def _render_markdown_report(payload: dict[str, Any]) -> str:
             f"(G1={ifi['gate1']['passed']}, G2={ifi['gate2']['passed']}, G3={ifi['gate3']['passed']})",
             f"- **Gate 4 Tahoe Compatibility Passed**: `{g4['passed']}` (`{g4['provenance_tag']}`)",
         ])
+
+    if payload.get("split_membership_hashes"):
+        lines.extend(["", "## Split Membership Hashes (SHA-256)", ""])
+        for skey, hdict in payload["split_membership_hashes"].items():
+            lines.append(f"- `{skey}`: `{json.dumps(hdict, sort_keys=True)}`")
 
     lines.extend(["", "## Explicit Epistemic & Empirical Limitations", ""])
     for lim in payload.get("limitations", []):
@@ -1301,17 +1914,42 @@ def main(argv: Sequence[str] | None = None) -> int:
     set_reproducible_seed(seed)
     dev = resolve_device(device_str)
     git_meta = _git_info(_REPO_ROOT)
+    runner_git_revision = git_meta.get("commit_sha") or "unknown"
     env_info = _collect_environment_info(dev)
+    run_mode = "synthetic_smoke" if synthetic_smoke else "empirical_real_bundle"
+
+    runtime_scaffold_path = (
+        None if (max_genes is not None and explicit_scaffold_path is None) else scaffold_path
+    )
+
+    # Mandatory shared integrity preflight BEFORE dispatching ANY real stage (0, 1, 2, or 3)
+    preflight_checksums: dict[str, Any] | None = None
+    preflight_replay: Any = None
+    phase2_producer_revision = "unknown"
+    if not synthetic_smoke:
+        preflight_checksums, preflight_replay, phase2_producer_revision = _run_shared_integrity_preflight(
+            bundle_dir=bundle_dir,
+            scaffold_path=scaffold_path,
+            explicit_scaffold=explicit_scaffold_path is not None,
+            stages=stages,
+            tier=tiers[0],
+            verify_all_checksums=verify_all_checksums,
+            uses_runtime_bundle_scaffold=(runtime_scaffold_path is None),
+        )
 
     t_total_start = time.perf_counter()
     runtime_by_stage: dict[str, float] = {}
     peak_by_stage: dict[str, int | None] = {}
+    split_membership_hashes: dict[str, dict[str, Any]] = {}
     stages_completed: list[int] = []
 
     report_payload: dict[str, Any] = {
         "report_version": REPORT_VERSION,
         "created_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "mode": "synthetic_smoke" if synthetic_smoke else "bundle",
+        "mode": run_mode,
+        "run_mode": run_mode,
+        "runner_git_revision": runner_git_revision,
+        "phase2_producer_revision": phase2_producer_revision,
         "git": git_meta,
         "environment": env_info,
         "config": {
@@ -1336,12 +1974,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         "stages_requested": stages,
         "stages_completed": stages_completed,
         "runtime_seconds_by_stage": runtime_by_stage,
+        "stage_peak_cuda_bytes": peak_by_stage,
         "peak_cuda_bytes_by_stage": peak_by_stage,
         "peak_cuda_bytes_overall": None,
+        "split_membership_hashes": split_membership_hashes,
     }
+    if preflight_checksums is not None:
+        report_payload["preflight_integrity"] = {
+            "checksum_verification": preflight_checksums,
+            "phase2_producer_revision": phase2_producer_revision,
+            "scaffold_checksum_verified": (
+                preflight_replay.scaffold_checksum_verified if preflight_replay is not None else None
+            ),
+            "phase3_loader_status": (
+                preflight_replay.phase3_loader_status if preflight_replay is not None else None
+            ),
+        }
 
     if 0 in stages:
         t0 = time.perf_counter()
+        s0_peak_active = _reset_cuda_peak(dev)
         s0_res = _run_stage_0(
             bundle_dir=bundle_dir,
             scaffold_path=scaffold_path,
@@ -1350,20 +2002,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             synthetic_smoke=synthetic_smoke,
             verify_all_checksums=verify_all_checksums,
             seed=seed,
-            git_commit=git_meta.get("commit_sha"),
+            preflight_checksums=preflight_checksums,
+            preflight_replay=preflight_replay,
+            producer_revision=phase2_producer_revision,
         )
         runtime_by_stage["stage_0"] = round(time.perf_counter() - t0, 4)
-        peak_by_stage["stage_0"] = None
+        peak_by_stage["stage_0"] = _get_cuda_peak(dev, s0_peak_active)
+        if synthetic_smoke:
+            report_payload["phase2_producer_revision"] = s0_res["phase2_producer_revision"]
         report_payload["stage_0_phase2_replay"] = s0_res
         stages_completed.append(0)
 
-    runtime_scaffold_path = (
-        None if (max_genes is not None and explicit_scaffold_path is None) else scaffold_path
-    )
-
     if 1 in stages:
         t0 = time.perf_counter()
-        s1_res, s1_peak = _run_stage_1(
+        s1_res, s1_peak, s1_hashes = _run_stage_1(
             bundle_dir=bundle_dir,
             scaffold_path=runtime_scaffold_path,
             stage_dir=output_dir / "stage_1",
@@ -1381,12 +2033,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         runtime_by_stage["stage_1"] = round(time.perf_counter() - t0, 4)
         peak_by_stage["stage_1"] = s1_peak
+        split_membership_hashes.update(s1_hashes)
         report_payload["stage_1_simplex_benchmark"] = s1_res
         stages_completed.append(1)
 
     if 2 in stages:
         t0 = time.perf_counter()
-        s2_res, s2_peak = _run_stage_2(
+        s2_res, s2_peak, s2_hashes = _run_stage_2(
             bundle_dir=bundle_dir,
             scaffold_path=runtime_scaffold_path,
             stage_dir=output_dir / "stage_2",
@@ -1399,12 +2052,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         runtime_by_stage["stage_2"] = round(time.perf_counter() - t0, 4)
         peak_by_stage["stage_2"] = s2_peak
+        split_membership_hashes.update(s2_hashes)
         report_payload["stage_2_longitudinal_field"] = s2_res
         stages_completed.append(2)
 
     if 3 in stages:
         t0 = time.perf_counter()
-        s3_res, s3_peak = _run_stage_3(
+        s3_res, s3_peak, s3_hashes = _run_stage_3(
             bundle_dir=bundle_dir,
             scaffold_path=scaffold_path,
             tahoe_metadata_dir=tahoe_metadata_dir,
@@ -1417,6 +2071,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         runtime_by_stage["stage_3"] = round(time.perf_counter() - t0, 4)
         peak_by_stage["stage_3"] = s3_peak
+        split_membership_hashes.update(s3_hashes)
         report_payload["stage_3_perturbation_and_tahoe"] = s3_res
         stages_completed.append(3)
 

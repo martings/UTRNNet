@@ -5,7 +5,9 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
+import re
 from typing import Any
+from urllib.parse import unquote
 import networkx as nx
 import pandas as pd
 import torch
@@ -184,6 +186,8 @@ def _resolve_safe_bundle_path(rel_path: Any, bundle_root: Path) -> tuple[Path | 
         return None, f"Unsafe manifest path traversal or absolute path rejected: {rel_path!r}"
     if not posix.parts or rel_path in (".", "./") or ":" in posix.parts[0]:
         return None, f"Unsafe or non-relative manifest path rejected: {rel_path!r}"
+    if any(part == "." for part in posix.parts) or posix.as_posix() != rel_path:
+        return None, f"Non-canonical relative manifest path rejected: {rel_path!r}"
 
     resolved = (bundle_root / posix).resolve()
     if not resolved.is_relative_to(bundle_root):
@@ -194,12 +198,12 @@ def _resolve_safe_bundle_path(rel_path: Any, bundle_root: Path) -> tuple[Path | 
 def _resolve_bundle_layout(gene_dir: Path) -> tuple[Path, Path | None, Path, bool]:
     """Detect whether `gene_dir` is a bundle directory, parent output dir, or legacy directory."""
     direct_manifest = gene_dir / MANIFEST_FILENAME
-    if direct_manifest.exists():
+    if direct_manifest.exists() or direct_manifest.is_symlink():
         return gene_dir, None, direct_manifest, True
 
     child_bundle = gene_dir / BUNDLE_SUBDIR_NAME
     child_manifest = child_bundle / MANIFEST_FILENAME
-    if child_manifest.exists():
+    if child_manifest.exists() or child_manifest.is_symlink():
         return child_bundle, gene_dir, child_manifest, True
 
     if child_bundle.is_dir():
@@ -207,6 +211,28 @@ def _resolve_bundle_layout(gene_dir: Path) -> tuple[Path, Path | None, Path, boo
             return child_bundle, gene_dir, child_manifest, False
 
     return gene_dir, None, direct_manifest, False
+
+
+def _enumerate_consumable_bundle_assets(bundle_dir: Path) -> set[str]:
+    """Enumerate all consumable on-disk assets inside `bundle_dir` excluding the manifest and OS/cache junk."""
+    assets: set[str] = set()
+    for path in bundle_dir.rglob("*"):
+        if not (path.is_file() or path.is_symlink()):
+            continue
+        rel = path.relative_to(bundle_dir)
+        if any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
+            continue
+        rel_posix = rel.as_posix()
+        if rel_posix == MANIFEST_FILENAME:
+            continue
+        is_consumable = (
+            rel.suffix.lower() == ".csv"
+            or rel.name in ("apa_metric_registry.json", "provenance.json")
+            or (len(rel.parts) > 1 and rel.parts[0] == "graphs")
+        )
+        if is_consumable:
+            assets.add(rel_posix)
+    return assets
 
 
 def _validate_manifest_file_entries(
@@ -278,6 +304,14 @@ def _validate_manifest_file_entries(
                 )
                 continue
             verified_files += 1
+
+    actual_assets = _enumerate_consumable_bundle_assets(bundle_dir)
+    unlisted_assets = sorted(actual_assets - set(files_obj.keys()))
+    if unlisted_assets:
+        errors.append(
+            "Bundle contains consumable asset(s) missing from manifest 'files' "
+            f"(exact producer inventory required): {unlisted_assets}"
+        )
 
     return errors, verified_files
 
@@ -408,6 +442,259 @@ def _validate_source_snapshot(
     return errors, warnings
 
 
+def _read_csv_if_valid(path: Path, errors: list[str]) -> pd.DataFrame | None:
+    if not path.is_file():
+        return None
+    try:
+        return pd.read_csv(path)
+    except (OSError, UnicodeDecodeError, pd.errors.ParserError, pd.errors.EmptyDataError, ValueError) as exc:
+        errors.append(f"Failed to parse {path.name!r} while verifying manifest metadata: {exc}")
+        return None
+
+
+def _col_str_set(df: pd.DataFrame | None, col: str) -> set[str]:
+    if df is None or df.empty or col not in df.columns:
+        return set()
+    return set(df[col].dropna().astype(str).tolist())
+
+
+def _nunique_pairs(df: pd.DataFrame | None, col_a: str, col_b: str) -> int:
+    if df is None or df.empty or col_a not in df.columns or col_b not in df.columns:
+        return 0
+    return int(df[[col_a, col_b]].dropna().drop_duplicates().shape[0])
+
+
+def _decode_entity_id(raw: str, prefixes: tuple[str, ...]) -> str:
+    for prefix in prefixes:
+        head = f"{prefix}:"
+        if raw.startswith(head):
+            return unquote(raw[len(head) :])
+    return raw
+
+
+def _strip_ensembl_version(value: str) -> str:
+    return re.sub(r"\.\d+$", "", value)
+
+
+def _check_declared_entity_entry(
+    ent_name: str,
+    declared: Any,
+    actual_ids: set[str],
+    prefixes: tuple[str, ...],
+    *,
+    allow_ensembl_base: bool = False,
+) -> list[str]:
+    errors: list[str] = []
+    if _is_nonneg_int(declared):
+        if int(declared) != len(actual_ids):
+            errors.append(
+                f"Manifest 'entities[{ent_name!r}]' count mismatch: "
+                f"declared {int(declared)}, parsed {len(actual_ids)}"
+            )
+        return errors
+
+    declared_list: list[Any] | None = None
+    if isinstance(declared, list):
+        declared_list = declared
+    elif isinstance(declared, dict):
+        if "count" in declared and _is_nonneg_int(declared["count"]):
+            if int(declared["count"]) != len(actual_ids):
+                errors.append(
+                    f"Manifest 'entities[{ent_name!r}].count' mismatch: "
+                    f"declared {int(declared['count'])}, parsed {len(actual_ids)}"
+                )
+        if isinstance(declared.get("ids"), list):
+            declared_list = declared["ids"]
+        else:
+            return errors
+    else:
+        return errors
+
+    if not all(isinstance(item, str) and bool(item.strip()) for item in declared_list):
+        errors.append(f"Manifest 'entities[{ent_name!r}]' list must contain only non-empty strings")
+        return errors
+
+    decoded = [item if item in actual_ids else _decode_entity_id(item, prefixes) for item in declared_list]
+    if len(decoded) != len(set(decoded)):
+        errors.append(f"Manifest 'entities[{ent_name!r}]' contains duplicate canonical entity IDs")
+        return errors
+
+    decoded_set = set(decoded)
+    if decoded_set == actual_ids:
+        return errors
+
+    if allow_ensembl_base and len(decoded_set) == len(actual_ids):
+        if {_strip_ensembl_version(x) for x in decoded_set} == {_strip_ensembl_version(x) for x in actual_ids}:
+            return errors
+
+    missing = sorted(actual_ids - decoded_set)[:5]
+    extra = sorted(decoded_set - actual_ids)[:5]
+    errors.append(
+        f"Manifest 'entities[{ent_name!r}]' mismatch against parsed tables: "
+        f"declared {len(decoded_set)}, parsed {len(actual_ids)} "
+        f"(missing sample={missing}, extra sample={extra})"
+    )
+    return errors
+
+
+def _validate_manifest_against_tables(
+    manifest: dict[str, Any],
+    bundle_dir: Path,
+) -> tuple[list[str], list[str]]:
+    """Cross-check declared `entities` and `relationship_counts` against parsed CSV tables."""
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    profiles = _read_csv_if_valid(bundle_dir / "apa_profiles.csv", errors)
+    isoforms = _read_csv_if_valid(bundle_dir / "utr_isoforms.csv", errors)
+    reg_sites = _read_csv_if_valid(bundle_dir / "regulatory_sites.csv", errors)
+    abundance = _read_csv_if_valid(bundle_dir / "regulator_abundance.csv", errors)
+    scores = _read_csv_if_valid(bundle_dir / "interaction_scores.csv", errors)
+    cpa_edges = _read_csv_if_valid(bundle_dir / "cpa_regulatory_edges.csv", errors)
+
+    if profiles is None or isoforms is None or scores is None:
+        return errors, warnings
+
+    populations = _col_str_set(profiles, "celltype_corrected")
+    genes = _col_str_set(profiles, "gene_id") or _col_str_set(isoforms, "gene_id")
+    pas = _col_str_set(profiles, "site_id")
+    isoforms_set = _col_str_set(isoforms, "isoform_id")
+
+    reg_source = scores if not scores.empty else reg_sites
+    reg_regions = _col_str_set(reg_source, "regulatory_site_id")
+    regulators = _col_str_set(reg_source, "regulator")
+
+    def _reg_by_class(target_cls: str) -> set[str]:
+        if reg_source is None or reg_source.empty or "regulator_class" not in reg_source.columns or "regulator" not in reg_source.columns:
+            return set()
+        sub = reg_source[reg_source["regulator_class"].astype(str) == target_cls]
+        return _col_str_set(sub, "regulator")
+
+    cpa_factors = _col_str_set(cpa_edges, "source")
+
+    entity_specs: dict[str, tuple[set[str], tuple[str, ...], bool]] = {
+        "population": (populations, ("population",), False),
+        "populations": (populations, ("population",), False),
+        "gene": (genes, ("gene",), True),
+        "genes": (genes, ("gene",), True),
+        "pas": (pas, ("pas", "PAS"), False),
+        "PAS": (pas, ("pas", "PAS"), False),
+        "pas_site": (pas, ("pas", "PAS"), False),
+        "pas_sites": (pas, ("pas", "PAS"), False),
+        "utr_isoform": (isoforms_set, ("utr_isoform", "UTR_isoform", "utr", "isoform"), False),
+        "UTR_isoform": (isoforms_set, ("utr_isoform", "UTR_isoform", "utr", "isoform"), False),
+        "utr_isoforms": (isoforms_set, ("utr_isoform", "UTR_isoform", "utr", "isoform"), False),
+        "isoform": (isoforms_set, ("utr_isoform", "UTR_isoform", "utr", "isoform"), False),
+        "isoforms": (isoforms_set, ("utr_isoform", "UTR_isoform", "utr", "isoform"), False),
+        "regulatory_region": (reg_regions, ("regulatory_region", "region", "regulatory_site"), False),
+        "regulatory_regions": (reg_regions, ("regulatory_region", "region", "regulatory_site"), False),
+        "region": (reg_regions, ("regulatory_region", "region", "regulatory_site"), False),
+        "regions": (reg_regions, ("regulatory_region", "region", "regulatory_site"), False),
+        "regulatory_site": (reg_regions, ("regulatory_region", "region", "regulatory_site"), False),
+        "regulatory_sites": (reg_regions, ("regulatory_region", "region", "regulatory_site"), False),
+        "regulator": (regulators, ("regulator", "RBP", "ARE-BP", "miRNA"), False),
+        "regulators": (regulators, ("regulator", "RBP", "ARE-BP", "miRNA"), False),
+        "RBP": (_reg_by_class("RBP"), ("regulator", "RBP"), False),
+        "rbp": (_reg_by_class("RBP"), ("regulator", "RBP"), False),
+        "rbps": (_reg_by_class("RBP"), ("regulator", "RBP"), False),
+        "ARE-BP": (_reg_by_class("ARE-BP"), ("regulator", "ARE-BP"), False),
+        "are_bp": (_reg_by_class("ARE-BP"), ("regulator", "ARE-BP"), False),
+        "miRNA": (_reg_by_class("miRNA"), ("regulator", "miRNA"), False),
+        "mirna": (_reg_by_class("miRNA"), ("regulator", "miRNA"), False),
+        "mirnas": (_reg_by_class("miRNA"), ("regulator", "miRNA"), False),
+        "cpa_factor": (cpa_factors, ("cpa_factor", "cpa"), False),
+        "cpa_factors": (cpa_factors, ("cpa_factor", "cpa"), False),
+        "cpa": (cpa_factors, ("cpa_factor", "cpa"), False),
+    }
+
+    entities = manifest.get("entities")
+    if isinstance(entities, dict):
+        for ent_name, ent_val in entities.items():
+            if ent_name in entity_specs:
+                actual_ids, prefixes, allow_base = entity_specs[ent_name]
+                errors.extend(
+                    _check_declared_entity_entry(
+                        ent_name,
+                        ent_val,
+                        actual_ids,
+                        prefixes,
+                        allow_ensembl_base=allow_base,
+                    )
+                )
+
+    iso_active = (
+        isoforms[isoforms["site_id"].astype(str).isin(pas)]
+        if ("site_id" in isoforms.columns and pas)
+        else isoforms
+    )
+    if (
+        not profiles.empty
+        and not iso_active.empty
+        and {"celltype_corrected", "site_id"}.issubset(profiles.columns)
+        and {"site_id", "isoform_id"}.issubset(iso_active.columns)
+    ):
+        uses_isoform_count = int(
+            profiles[["celltype_corrected", "site_id"]]
+            .dropna()
+            .drop_duplicates()
+            .merge(
+                iso_active[["site_id", "isoform_id"]].dropna().drop_duplicates(),
+                on="site_id",
+                how="inner",
+            )
+            .shape[0]
+        )
+    else:
+        uses_isoform_count = 0
+
+    site_src = scores if not scores.empty else reg_sites
+    cand_reg_count = (
+        _nunique_pairs(scores, "regulator", "gene_id")
+        if ("gene_id" in scores.columns and not scores.empty)
+        else (int(scores["regulator"].dropna().nunique()) if (not scores.empty and "regulator" in scores.columns) else 0)
+    )
+    expected_rel_counts: dict[str, int] = {
+        "gene_has_pas": _nunique_pairs(profiles, "gene_id", "site_id"),
+        "gene_has_PAS": _nunique_pairs(profiles, "gene_id", "site_id"),
+        "pas_defines_isoform": _nunique_pairs(isoforms, "site_id", "isoform_id"),
+        "PAS_defines_candidate_isoform": _nunique_pairs(isoforms, "site_id", "isoform_id"),
+        "isoform_contains_site": _nunique_pairs(site_src, "isoform_id", "regulatory_site_id"),
+        "contains_site": _nunique_pairs(site_src, "isoform_id", "regulatory_site_id"),
+        "region_candidate_binding": _nunique_pairs(scores, "regulatory_site_id", "regulator"),
+        "candidate_binding": int(len(scores)),
+        "population_expresses_gene": _nunique_pairs(profiles, "celltype_corrected", "gene_id"),
+        "expresses_gene": _nunique_pairs(profiles, "celltype_corrected", "gene_id"),
+        "population_expresses_regulator": _nunique_pairs(abundance, "population", "regulator"),
+        "expresses_regulator": _nunique_pairs(abundance, "population", "regulator"),
+        "population_uses_pas": _nunique_pairs(profiles, "celltype_corrected", "site_id"),
+        "population_uses_isoform": uses_isoform_count,
+        "uses_isoform": uses_isoform_count,
+        "candidate_regulation": cand_reg_count,
+        "regulator_candidate_regulation": cand_reg_count,
+        "cpa_modulates_apa": int(len(cpa_edges)) if cpa_edges is not None else 0,
+        "modulates_apa": int(len(cpa_edges)) if cpa_edges is not None else 0,
+    }
+
+    rel_counts = manifest.get("relationship_counts")
+    if isinstance(rel_counts, dict):
+        for rel_name, count_val in rel_counts.items():
+            if not isinstance(rel_name, str) or not _is_nonneg_int(count_val):
+                continue
+            if rel_name in expected_rel_counts:
+                expected_count = expected_rel_counts[rel_name]
+                if int(count_val) != expected_count:
+                    errors.append(
+                        f"Manifest 'relationship_counts[{rel_name!r}]' mismatch against parsed tables: "
+                        f"declared {int(count_val)}, computed {expected_count}"
+                    )
+            else:
+                warnings.append(
+                    f"Manifest 'relationship_counts' contains unrecognized key {rel_name!r}; skipping content cross-check"
+                )
+
+    return errors, warnings
+
+
 def _validate_manifest_file(
     manifest_file: Path,
     bundle_dir: Path,
@@ -459,6 +746,11 @@ def _validate_manifest_file(
     )
     errors.extend(snap_errors)
     warnings.extend(snap_warnings)
+
+    if not errors:
+        meta_errors, meta_warnings = _validate_manifest_against_tables(manifest, bundle_dir)
+        errors.extend(meta_errors)
+        warnings.extend(meta_warnings)
     return manifest, errors, warnings, verified_files
 
 
@@ -476,12 +768,16 @@ def _validate_upstream_tables(
             errors.append(f"Missing required upstream table {table_name!r} in {table_dir}")
             continue
         present_tables.append(table_name)
-        df_head = pd.read_csv(fpath, nrows=5)
-        missing_cols = [c for c in req_cols if c not in df_head.columns]
-        if missing_cols:
-            errors.append(f"Table {table_name!r} missing required columns: {missing_cols}")
-        with fpath.open("r", encoding="utf-8") as fh:
-            n_rows = max(sum(1 for _ in fh) - 1, 0)
+        try:
+            df_head = pd.read_csv(fpath, nrows=5)
+            missing_cols = [c for c in req_cols if c not in df_head.columns]
+            if missing_cols:
+                errors.append(f"Table {table_name!r} missing required columns: {missing_cols}")
+            with fpath.open("r", encoding="utf-8") as fh:
+                n_rows = max(sum(1 for _ in fh) - 1, 0)
+        except (OSError, UnicodeDecodeError, pd.errors.ParserError, pd.errors.EmptyDataError, ValueError) as exc:
+            errors.append(f"Failed to read required upstream table {table_name!r}: {exc}")
+            continue
         row_counts[table_name] = n_rows
         if n_rows == 0 and table_name in ("apa_profiles.csv", "utr_isoforms.csv"):
             errors.append(f"Required core upstream table {table_name!r} has 0 rows")
@@ -490,12 +786,15 @@ def _validate_upstream_tables(
         fpath = table_dir / opt_name
         if fpath.is_file():
             present_tables.append(opt_name)
-            df_head = pd.read_csv(fpath, nrows=5)
-            missing_cols = [c for c in opt_cols if c not in df_head.columns]
-            if missing_cols:
-                warnings.append(f"Optional table {opt_name!r} missing columns: {missing_cols}")
-            with fpath.open("r", encoding="utf-8") as fh:
-                row_counts[opt_name] = max(sum(1 for _ in fh) - 1, 0)
+            try:
+                df_head = pd.read_csv(fpath, nrows=5)
+                missing_cols = [c for c in opt_cols if c not in df_head.columns]
+                if missing_cols:
+                    warnings.append(f"Optional table {opt_name!r} missing columns: {missing_cols}")
+                with fpath.open("r", encoding="utf-8") as fh:
+                    row_counts[opt_name] = max(sum(1 for _ in fh) - 1, 0)
+            except (OSError, UnicodeDecodeError, pd.errors.ParserError, pd.errors.EmptyDataError, ValueError) as exc:
+                errors.append(f"Failed to read optional upstream table {opt_name!r}: {exc}")
 
     return present_tables, row_counts, errors, warnings
 
@@ -528,14 +827,13 @@ def validate_utrnet_upstream_directory(
         return report
 
     bundle_dir, source_dir, manifest_file, manifest_detected = _resolve_bundle_layout(gene_dir)
-    present_tables, row_counts, errors, warnings = _validate_upstream_tables(bundle_dir)
-
-    manifest_path: str | None = str(manifest_file) if manifest_file.exists() else None
+    manifest_path: str | None = str(manifest_file) if (manifest_file.exists() or manifest_file.is_symlink()) else None
     verified_files = 0
+    manifest_errors: list[str] = []
+    manifest_warnings: list[str] = []
     if manifest_detected or require_manifest:
-        if not manifest_file.exists():
+        if not (manifest_file.exists() or manifest_file.is_symlink()):
             manifest_errors = [f"Missing required upstream manifest {MANIFEST_FILENAME!r} in {bundle_dir}"]
-            manifest_warnings: list[str] = []
         else:
             _, manifest_errors, manifest_warnings, verified_files = _validate_manifest_file(
                 manifest_file,
@@ -543,8 +841,17 @@ def validate_utrnet_upstream_directory(
                 source_dir,
                 verify_checksums=verify_checksums,
             )
-        errors.extend(manifest_errors)
-        warnings.extend(manifest_warnings)
+
+    if manifest_errors:
+        present_tables: list[str] = []
+        row_counts: dict[str, int] = {}
+        table_errors: list[str] = []
+        table_warnings: list[str] = []
+    else:
+        present_tables, row_counts, table_errors, table_warnings = _validate_upstream_tables(bundle_dir)
+    errors = list(table_errors) + list(manifest_errors)
+    warnings = list(table_warnings) + list(manifest_warnings)
+    if manifest_detected or require_manifest:
         if manifest_errors or errors:
             bundle_integrity = "invalid"
         elif verify_checksums:
@@ -690,14 +997,16 @@ def verify_upstream_to_cell_state_compatibility(
     required_present = target_dir.is_dir() and all(
         (target_dir / tbl).is_file() for tbl in REQUIRED_UPSTREAM_TABLES
     )
-    if not required_present:
+    if not required_present or up_report.bundle_integrity == "invalid":
         exp_report = ValidationReport(
             valid=False,
             schema_version=SCHEMA_VERSION,
             node_counts={},
             edge_counts={},
             edge_categories_present=[],
-            errors=["Cannot construct cell-regulatory-state/v0.1 graph without required upstream tables"],
+            errors=[
+                "Cannot construct cell-regulatory-state/v0.1 graph from missing or invalid upstream bundle"
+            ],
         )
         checks = {
             "population_count_matches": False,
@@ -724,7 +1033,7 @@ def verify_upstream_to_cell_state_compatibility(
             raise ValueError("Schema compatibility check failed:\n- " + "\n- ".join(errors))
         return compat
 
-    data = from_utrnet_directory(target_dir)
+    data = from_utrnet_directory(target_dir, _skip_upstream_validation=True)
     exp_report = validate_cell_regulatory_state(data, raise_on_error=False)
     errors.extend(exp_report.errors)
 

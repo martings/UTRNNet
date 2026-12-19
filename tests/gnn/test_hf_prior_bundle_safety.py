@@ -242,3 +242,192 @@ def test_load_prior_from_hub_pinned_revision_offline_and_mock_fetcher(tmp_path: 
         offline=True,
     )
     assert g_direct["gene"].num_nodes > 0
+
+
+def _populate_hf_hub_cache_layout(
+    cache_root: Path,
+    repo_id: str,
+    commit_sha: str,
+    *,
+    staging_dir: Path,
+    ref_name: str | None = "main",
+) -> tuple[Path, Path, Path]:
+    """Populate a realistic huggingface_hub cache layout with snapshots/<sha>/ symlinking to ../../blobs/."""
+    create_huggingface_prior_bundle(staging_dir, bundle_name=f"{repo_id}@{commit_sha}")
+    repo_cache = cache_root / f"models--{repo_id.replace('/', '--')}"
+    blobs_dir = repo_cache / "blobs"
+    snap_dir = repo_cache / "snapshots" / commit_sha
+    blobs_dir.mkdir(parents=True, exist_ok=True)
+    snap_dir.mkdir(parents=True, exist_ok=True)
+
+    for src in sorted(staging_dir.iterdir()):
+        if not src.is_file():
+            continue
+        blob_id = hashlib.sha256(src.read_bytes()).hexdigest()
+        blob_path = blobs_dir / blob_id
+        blob_path.write_bytes(src.read_bytes())
+        link_path = snap_dir / src.name
+        link_path.symlink_to(Path("..") / ".." / "blobs" / blob_id)
+
+    if ref_name is not None:
+        refs_dir = repo_cache / "refs"
+        refs_dir.mkdir(parents=True, exist_ok=True)
+        (refs_dir / ref_name).write_text(f"{commit_sha}\n", encoding="utf-8")
+
+    return repo_cache, blobs_dir, snap_dir
+
+
+def test_load_prior_from_hub_real_hf_cache_symlinks_online_to_offline(tmp_path: Path):
+    cache_root = tmp_path / "hf_hub_cache"
+    staging_dir = tmp_path / "staging"
+    repo_id = "martings/utrnnet-regulatory-priors"
+    commit_sha = "0123456789abcdef0123456789abcdef01234567"
+
+    class _MockHFHub:
+        def __init__(self, *, write_ref: bool = True) -> None:
+            self.calls = 0
+            self.write_ref = write_ref
+
+        def snapshot_download(
+            self,
+            *,
+            repo_id: str,
+            revision: str,
+            cache_dir: str,
+            local_files_only: bool = False,
+        ) -> str:
+            assert local_files_only is False
+            self.calls += 1
+            _, _, snap_dir = _populate_hf_hub_cache_layout(
+                Path(cache_dir),
+                repo_id,
+                commit_sha,
+                staging_dir=staging_dir,
+                ref_name=revision if (self.write_ref and revision != commit_sha) else None,
+            )
+            return str(snap_dir)
+
+    # 1. Cold online load using real HF cache symlink layout (snapshots/<sha>/ -> ../../blobs/<blob>)
+    mock_hub = _MockHFHub(write_ref=False)
+    g_online = load_prior_from_hub(
+        "human",
+        repo_id=repo_id,
+        revision="main",
+        cache_dir=cache_root,
+        offline=False,
+        fetcher=mock_hub,
+    )
+    assert mock_hub.calls == 1
+    assert g_online["gene"].num_nodes > 0
+    assert validate_cell_regulatory_state(g_online, raise_on_error=True).valid is True
+
+    repo_cache = cache_root / f"models--{repo_id.replace('/', '--')}"
+    snap_dir = repo_cache / "snapshots" / commit_sha
+    blobs_dir = repo_cache / "blobs"
+    assert (snap_dir / "preassembled_human_prior_graph.pt").is_symlink()
+    assert (repo_cache / "refs" / "main").read_text(encoding="utf-8").strip() == commit_sha
+
+    # 2. Subsequent offline=True replay works both via branch ref and via immutable commit SHA
+    g_offline_ref = load_prior_from_hub(
+        "mouse",
+        repo_id=repo_id,
+        revision="main",
+        cache_dir=cache_root,
+        offline=True,
+    )
+    assert g_offline_ref["gene"].num_nodes == 1
+
+    g_offline_sha = load_prior_from_hub(
+        "full",
+        repo_id=repo_id,
+        revision=commit_sha,
+        cache_dir=cache_root,
+        offline=True,
+    )
+    assert g_offline_sha["gene"].num_nodes == len(DEFAULT_PRIOR_GENES)
+
+    # 3. Direct online call with no fetcher reuses verified HF cache cleanly
+    g_cached_online = load_prior_from_hub(
+        "human",
+        repo_id=repo_id,
+        revision="main",
+        cache_dir=cache_root,
+        offline=False,
+    )
+    assert g_cached_online["gene"].num_nodes == g_online["gene"].num_nodes
+
+    # 4. Symlink escaping outside <repo_cache>/blobs/ is STILL rejected (direct & via blobs hop & manifest)
+    outside_file = tmp_path / "outside_secret.pt"
+    human_link = snap_dir / "preassembled_human_prior_graph.pt"
+    orig_human_target = human_link.resolve()
+    outside_file.write_bytes(orig_human_target.read_bytes())
+
+    human_link.unlink()
+    human_link.symlink_to(outside_file)
+    with pytest.raises(ValueError, match="escapes bundle root"):
+        load_prior_from_hub("human", repo_id=repo_id, revision="main", cache_dir=cache_root, offline=True)
+
+    # Double-hop symlink: snapshot -> ../../blobs/<evil_link> -> outside_file
+    evil_blob = blobs_dir / "evil_blob_symlink"
+    evil_blob.symlink_to(outside_file)
+    human_link.unlink()
+    human_link.symlink_to(Path("..") / ".." / "blobs" / "evil_blob_symlink")
+    with pytest.raises(ValueError, match="escapes bundle root"):
+        verify_prior_bundle_manifest(snap_dir, verify_checksums=True)
+    evil_blob.unlink()
+
+    # Restore valid human symlink
+    human_link.unlink()
+    human_link.symlink_to(Path("..") / ".." / "blobs" / orig_human_target.name)
+
+    # Symlinked manifest.json escaping outside blobs/ is rejected
+    manifest_link = snap_dir / "manifest.json"
+    orig_manifest_target = manifest_link.resolve()
+    outside_manifest = tmp_path / "outside_manifest.json"
+    outside_manifest.write_bytes(orig_manifest_target.read_bytes())
+    manifest_link.unlink()
+    manifest_link.symlink_to(outside_manifest)
+    with pytest.raises(ValueError, match="escapes bundle root"):
+        verify_prior_bundle_manifest(snap_dir, verify_checksums=True)
+    manifest_link.unlink()
+    manifest_link.symlink_to(Path("..") / ".." / "blobs" / orig_manifest_target.name)
+
+    # Non-HF flat directory symlinking to a sibling blobs/ directory is STILL rejected
+    flat_dir = tmp_path / "flat_bundle"
+    create_huggingface_prior_bundle(flat_dir)
+    sibling_blobs = tmp_path / "blobs"
+    sibling_blobs.mkdir()
+    flat_human = flat_dir / "preassembled_human_prior_graph.pt"
+    moved_blob = sibling_blobs / "human.pt"
+    moved_blob.write_bytes(flat_human.read_bytes())
+    flat_human.unlink()
+    flat_human.symlink_to(moved_blob)
+    with pytest.raises(ValueError, match="escapes bundle root"):
+        verify_prior_bundle_manifest(flat_dir, verify_checksums=True)
+
+    # 5. Corrupting 1 byte inside blobs/ fails BOTH offline and online paths
+    _flip_last_byte(orig_human_target)
+    with pytest.raises(ValueError, match="SHA-256 checksum mismatch"):
+        load_prior_from_hub("human", repo_id=repo_id, revision="main", cache_dir=cache_root, offline=True)
+    with pytest.raises(ValueError, match="SHA-256 checksum mismatch"):
+        load_prior_from_hub("human", repo_id=repo_id, revision=commit_sha, cache_dir=cache_root, offline=True)
+
+    class _CorruptHub:
+        def snapshot_download(self, *, repo_id: str, revision: str, cache_dir: str, local_files_only: bool = False):
+            return str(snap_dir)
+
+    with pytest.raises(ValueError, match="SHA-256 checksum mismatch"):
+        load_prior_from_hub(
+            "human",
+            repo_id=repo_id,
+            revision="main",
+            cache_dir=cache_root,
+            offline=False,
+            fetcher=_CorruptHub(),
+        )
+
+    # 6. Corrupting 1 byte of rbp_prior_catalog.json blob also fails offline replay
+    cat_blob = (snap_dir / "rbp_prior_catalog.json").resolve()
+    _flip_last_byte(cat_blob)
+    with pytest.raises(ValueError, match="SHA-256 checksum mismatch"):
+        load_prior_from_hub("mouse", repo_id=repo_id, revision="main", cache_dir=cache_root, offline=True)

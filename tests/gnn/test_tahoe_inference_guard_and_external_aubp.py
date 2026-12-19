@@ -23,8 +23,10 @@ from utrnnet.evaluation.external_aubp_benchmark import (
     DATASET_EV2_TTP_3H_STUDY,
     DATASET_EV2_TTP_6H_STUDY,
     GSE157052_ELAVL1_STUDY,
+    CalibrationProvenanceManifest,
     ExternalAUBPStudySpec,
     LiftoverAuditSummary,
+    VersionedOrthologyMap,
     audit_liftover_intervals,
     degree_matched_permute_edges,
     evaluate_clip_prior_ablation,
@@ -48,6 +50,7 @@ from utrnnet.tahoe import (
     MammaryTahoeCompatibilityAssessment,
     ObservedTahoeBenchmarkConfig,
     TahoeGuardedInferenceWrapper,
+    TahoeSplitManifest,
     evaluate_domain_compatibility,
     evaluate_mammary_tahoe_compatibility,
     evaluate_observed_tahoe_expression_transfer,
@@ -237,7 +240,17 @@ def test_observed_tahoe_expression_transfer_pinned_provenance_and_dci_calibratio
     as_json = json.dumps(syn_report.to_dict())
     assert SYNTHETIC_CALIBRATION_TAG in as_json
 
-    # 3. Observed shard config succeeds when real shard IDs are explicitly pinned
+    # 3. Observed shard config succeeds when real shard IDs, cell_line_ids, and frozen split_manifest are pinned
+    obs_manifest = TahoeSplitManifest(
+        manifest_id="tahoe_split_v1",
+        tahoe_revision=DATASET_REVISION,
+        shard_ids=("train-00000-of-03388.parquet", "train-00001-of-03388.parquet"),
+        train_cell_lines=("CVCL_TRAIN_01",),
+        held_out_cell_lines=("CVCL_0031", "CVCL_0179"),
+        treated_to_vehicle=dict(zip(sample_ids, vehicle_ids)),
+        normalization_method="log1p_cp10k_delta_vs_dmso",
+        sample_to_cell_line=dict(zip(sample_ids, cell_lines)),
+    )
     obs_cfg = ObservedTahoeBenchmarkConfig(
         tahoe_revision=DATASET_REVISION,
         sample_ids=sample_ids,
@@ -246,17 +259,22 @@ def test_observed_tahoe_expression_transfer_pinned_provenance_and_dci_calibratio
         normalization_method="log1p_cp10k_delta_vs_dmso",
         is_synthetic_data=False,
         shard_ids=("train-00000-of-03388.parquet", "train-00001-of-03388.parquet"),
+        split_manifest=obs_manifest,
         seed=42,
     )
     obs_report = evaluate_observed_tahoe_expression_transfer(
         observed_delta=true_delta,
         predicted_delta=pred_delta,
         dci_scores=dci_scores,
+        cell_line_ids=cell_lines,
         config=obs_cfg,
     )
     assert obs_report.provenance_tag == OBSERVED_TAHOE_TAG
     assert obs_report.is_synthetic_data is False
     assert obs_report.shard_ids == ("train-00000-of-03388.parquet", "train-00001-of-03388.parquet")
+    assert obs_report.split_manifest_id == "tahoe_split_v1"
+    assert obs_report.n_input_samples == n_samples
+    assert obs_report.n_excluded_out_of_holdout == 0
 
     # 4. Rejects aliasing vehicle controls with treated sample IDs
     aliased_cfg = ObservedTahoeBenchmarkConfig(
@@ -275,6 +293,166 @@ def test_observed_tahoe_expression_transfer_pinned_provenance_and_dci_calibratio
         )
 
 
+def test_observed_tahoe_split_manifest_holdout_guards_codex_p1_3():
+    # Codex P1 #3 regression: declared holdout test_A, rows test_A (err=10) + training_B (err=0).
+    obs_delta = np.array([[10.0, 10.0], [0.0, 0.0]], dtype=np.float64)
+    pred_delta = np.zeros_like(obs_delta)
+    veh_expr = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float64)
+    trt_expr = veh_expr + obs_delta
+    base_delta = np.array([[2.0, 2.0], [1.0, 1.0]], dtype=np.float64)
+    dci = np.array([0.9, 0.1], dtype=np.float64)
+    sample_ids = ("smp_test_A", "smp_train_B")
+    vehicle_ids = ("veh_test_A", "veh_train_B")
+    cell_lines = ("test_A", "training_B")
+    shards = ("train-00000-of-03388.parquet",)
+
+    manifest = TahoeSplitManifest(
+        manifest_id="frozen_split_p1_3",
+        tahoe_revision=DATASET_REVISION,
+        shard_ids=shards,
+        train_cell_lines=("training_B",),
+        held_out_cell_lines=("test_A",),
+        treated_to_vehicle={"smp_test_A": "veh_test_A", "smp_train_B": "veh_train_B"},
+        normalization_method="log1p_cp10k_delta_vs_dmso",
+        sample_to_cell_line={"smp_test_A": "test_A", "smp_train_B": "training_B"},
+    )
+    cfg = ObservedTahoeBenchmarkConfig(
+        tahoe_revision=DATASET_REVISION,
+        sample_ids=sample_ids,
+        vehicle_control_sample_ids=vehicle_ids,
+        held_out_cell_lines=("test_A",),
+        normalization_method="log1p_cp10k_delta_vs_dmso",
+        is_synthetic_data=False,
+        shard_ids=shards,
+        split_manifest=manifest,
+        n_bootstrap=20,
+        seed=42,
+    )
+
+    # 1. Mixed out-of-holdout rows raise by default (never silently report n=2, MAE=5.0)
+    with pytest.raises(ValueError, match="Out-of-holdout rows detected"):
+        evaluate_observed_tahoe_expression_transfer(
+            observed_delta=obs_delta,
+            predicted_delta=pred_delta,
+            dci_scores=dci,
+            cell_line_ids=cell_lines,
+            config=cfg,
+        )
+
+    # 2. With subset_to_holdout=True, every aligned array is consistently subset to test_A -> n=1, MAE=10.0
+    sub_report = evaluate_observed_tahoe_expression_transfer(
+        treated_expression=trt_expr,
+        vehicle_control_expression=veh_expr,
+        predicted_delta=pred_delta,
+        baseline_delta=base_delta,
+        dci_scores=dci,
+        cell_line_ids=cell_lines,
+        config=cfg,
+        subset_to_holdout=True,
+    )
+    assert sub_report.provenance_tag == OBSERVED_TAHOE_TAG
+    assert sub_report.n_samples == 1
+    assert sub_report.n_input_samples == 2
+    assert sub_report.n_excluded_out_of_holdout == 1
+    assert sub_report.model_mae == pytest.approx(10.0)
+    assert sub_report.baseline_mae == pytest.approx(8.0)
+    assert sub_report.sample_ids == ("smp_test_A",)
+    assert sub_report.vehicle_control_sample_ids == ("veh_test_A",)
+    assert sub_report.cell_line_ids == ("test_A",)
+    assert sub_report.coverage_error_curve[0].n_covered_samples == 1
+
+    # 3. cell_line_ids=None rejected in observed mode
+    with pytest.raises(ValueError, match="requires per-row cell_line_ids"):
+        evaluate_observed_tahoe_expression_transfer(
+            observed_delta=obs_delta,
+            predicted_delta=pred_delta,
+            dci_scores=dci,
+            cell_line_ids=None,
+            config=cfg,
+        )
+
+    # 4. Duplicate sample_ids rejected
+    dup_cfg = ObservedTahoeBenchmarkConfig(
+        tahoe_revision=DATASET_REVISION,
+        sample_ids=("smp_test_A", "smp_test_A"),
+        vehicle_control_sample_ids=vehicle_ids,
+        held_out_cell_lines=("test_A",),
+        is_synthetic_data=False,
+        shard_ids=shards,
+        split_manifest=manifest,
+    )
+    with pytest.raises(ValueError, match="unique per-row sample IDs"):
+        evaluate_observed_tahoe_expression_transfer(
+            observed_delta=obs_delta,
+            predicted_delta=pred_delta,
+            dci_scores=dci,
+            cell_line_ids=("test_A", "test_A"),
+            config=dup_cfg,
+        )
+
+    # 5. Missing split_manifest rejected in observed mode
+    no_manifest_cfg = ObservedTahoeBenchmarkConfig(
+        tahoe_revision=DATASET_REVISION,
+        sample_ids=("smp_test_A",),
+        vehicle_control_sample_ids=("veh_test_A",),
+        held_out_cell_lines=("test_A",),
+        is_synthetic_data=False,
+        shard_ids=shards,
+    )
+    with pytest.raises(ValueError, match="requires a frozen split_manifest"):
+        evaluate_observed_tahoe_expression_transfer(
+            observed_delta=obs_delta[:1],
+            predicted_delta=pred_delta[:1],
+            dci_scores=dci[:1],
+            cell_line_ids=("test_A",),
+            config=no_manifest_cfg,
+        )
+
+    # 6. Overlapping train/held-out lines, mismatched revision/shards/vehicle mapping rejected
+    with pytest.raises(ValueError, match="overlap"):
+        TahoeSplitManifest(
+            tahoe_revision=DATASET_REVISION,
+            shard_ids=shards,
+            train_cell_lines=("test_A",),
+            held_out_cell_lines=("test_A",),
+            treated_to_vehicle={"smp_test_A": "veh_test_A"},
+        )
+    bad_rev_manifest = TahoeSplitManifest(
+        tahoe_revision="deadbeef",
+        shard_ids=shards,
+        train_cell_lines=("training_B",),
+        held_out_cell_lines=("test_A",),
+        treated_to_vehicle={"smp_test_A": "veh_test_A", "smp_train_B": "veh_train_B"},
+    )
+    with pytest.raises(ValueError, match="tahoe_revision"):
+        evaluate_observed_tahoe_expression_transfer(
+            observed_delta=obs_delta[:1],
+            predicted_delta=pred_delta[:1],
+            dci_scores=dci[:1],
+            cell_line_ids=("test_A",),
+            config=no_manifest_cfg,
+            split_manifest=bad_rev_manifest,
+        )
+    bad_veh_cfg = ObservedTahoeBenchmarkConfig(
+        tahoe_revision=DATASET_REVISION,
+        sample_ids=sample_ids,
+        vehicle_control_sample_ids=("veh_train_B", "veh_test_A"),  # swapped!
+        held_out_cell_lines=("test_A",),
+        is_synthetic_data=False,
+        shard_ids=shards,
+        split_manifest=manifest,
+        subset_to_holdout=True,
+    )
+    with pytest.raises(ValueError, match="treated_to_vehicle pairing"):
+        evaluate_observed_tahoe_expression_transfer(
+            observed_delta=obs_delta,
+            predicted_delta=pred_delta,
+            dci_scores=dci,
+            cell_line_ids=cell_lines,
+            config=bad_veh_cfg,
+        )
+
+
 def test_external_aubp_stability_benchmark_gse157052_and_dataset_ev2():
     set_reproducible_seed(42)
     rng = np.random.default_rng(42)
@@ -285,12 +463,20 @@ def test_external_aubp_stability_benchmark_gse157052_and_dataset_ev2():
     # Predict 35 of 40 genes accurately
     pred_gse = {g: float(obs_gse[g] + rng.normal(0.0, 0.10)) for g in genes_human[:35]}
 
+    clean_manifest = CalibrationProvenanceManifest(
+        manifest_id="aubp_cal_manifest_v1",
+        revision="r1",
+        training_accessions=("ENCSR000EEO",),
+        calibration_accessions=("POSTAR3_CLIP_0012",),
+        feature_source_accessions=("GENCODE_V44_3UTR",),
+    )
+
     res_gse = evaluate_external_aubp_stability_benchmark(
         GSE157052_ELAVL1_STUDY,
         obs_gse,
         pred_gse,
         prediction_units="log2_half_life_fold_change",
-        calibration_provenance_studies=["ENCSR000EEO", "POSTAR3_CLIP_0012"],
+        provenance_manifest=clean_manifest,
         seed=42,
     )
     assert res_gse.study_accession == "GSE157052"
@@ -304,14 +490,106 @@ def test_external_aubp_stability_benchmark_gse157052_and_dataset_ev2():
     assert res_gse.pearson_r > 0.65
     assert res_gse.spearman_r > 0.60
     assert res_gse.calibration_holdout_verified is True
+    assert res_gse.calibration_holdout_status == "verified_manifest"
+    assert res_gse.provenance_manifest_id == "aubp_cal_manifest_v1"
 
-    # 2. Calibration provenance leakage rejection
+    # 2. Calibration provenance leakage rejection (series + constituent GSM + alias)
     with pytest.raises(ValueError, match="Calibration holdout violation"):
         evaluate_external_aubp_stability_benchmark(
             GSE157052_ELAVL1_STUDY,
             obs_gse,
             pred_gse,
             calibration_provenance_studies=["GSE157052"],
+        )
+
+    # Codex P1 #6 regression A: omitted provenance is NEVER verified
+    with pytest.raises(ValueError, match="unverified_unknown_provenance"):
+        evaluate_external_aubp_stability_benchmark(
+            GSE157052_ELAVL1_STUDY,
+            obs_gse,
+            pred_gse,
+        )
+    unver = evaluate_external_aubp_stability_benchmark(
+        GSE157052_ELAVL1_STUDY,
+        obs_gse,
+        pred_gse,
+        require_verified_holdout=False,
+    )
+    assert unver.calibration_holdout_verified is False
+    assert unver.calibration_holdout_status == "unverified_unknown_provenance"
+
+    # Legacy study list without pinned manifest cannot mark verified
+    with pytest.raises(ValueError, match="unverified_missing_manifest"):
+        evaluate_external_aubp_stability_benchmark(
+            GSE157052_ELAVL1_STUDY,
+            obs_gse,
+            pred_gse,
+            calibration_provenance_studies=["ENCSR000EEO"],
+        )
+    unver_list = evaluate_external_aubp_stability_benchmark(
+        GSE157052_ELAVL1_STUDY,
+        obs_gse,
+        pred_gse,
+        calibration_provenance_studies=["ENCSR000EEO"],
+        require_verified_holdout=False,
+    )
+    assert unver_list.calibration_holdout_verified is False
+    assert unver_list.calibration_holdout_status == "unverified_missing_manifest"
+
+    # Incomplete manifest (missing feature_source_accessions) cannot mark verified
+    incomplete_manifest = CalibrationProvenanceManifest(
+        manifest_id="incomplete_v1",
+        revision="r1",
+        training_accessions=("ENCSR000EEO",),
+        calibration_accessions=("POSTAR3_CLIP_0012",),
+    )
+    with pytest.raises(ValueError, match="unverified_incomplete_manifest"):
+        evaluate_external_aubp_stability_benchmark(
+            GSE157052_ELAVL1_STUDY,
+            obs_gse,
+            pred_gse,
+            provenance_manifest=incomplete_manifest,
+        )
+
+    # Codex P1 #6 regression B: GSM4751731 (constituent of GSE157052) triggers holdout violation
+    with pytest.raises(ValueError, match="Calibration holdout violation"):
+        evaluate_external_aubp_stability_benchmark(
+            GSE157052_ELAVL1_STUDY,
+            obs_gse,
+            pred_gse,
+            calibration_provenance_studies=["GSM4751731"],
+        )
+    leaked_manifest = CalibrationProvenanceManifest(
+        manifest_id="leaked_v1",
+        revision="r1",
+        training_accessions=("ENCSR000EEO",),
+        calibration_accessions=("POSTAR3_CLIP_0012",),
+        feature_source_accessions=("GENCODE_V44_3UTR",),
+        reused_source_accessions=("gsm4751731_rep2",),
+    )
+    with pytest.raises(ValueError, match="Calibration holdout violation"):
+        evaluate_external_aubp_stability_benchmark(
+            GSE157052_ELAVL1_STUDY,
+            obs_gse,
+            pred_gse,
+            provenance_manifest=leaked_manifest,
+        )
+
+    # Custom canonical alias resolution catches transitive reused-source IDs
+    alias_manifest = CalibrationProvenanceManifest(
+        manifest_id="alias_v1",
+        revision="r1",
+        training_accessions=("CUSTOM_SRC_99",),
+        calibration_accessions=("POSTAR3_CLIP_0012",),
+        feature_source_accessions=("GENCODE_V44_3UTR",),
+        canonical_series_aliases={"GSM4751731": ("CUSTOM_SRC_99",)},
+    )
+    with pytest.raises(ValueError, match="Calibration holdout violation"):
+        evaluate_external_aubp_stability_benchmark(
+            GSE157052_ELAVL1_STUDY,
+            obs_gse,
+            pred_gse,
+            provenance_manifest=alias_manifest,
         )
 
     # 3. Unit mismatch rejections & explicit linear conversion
@@ -321,6 +599,7 @@ def test_external_aubp_stability_benchmark_gse157052_and_dataset_ev2():
             obs_gse,
             pred_gse,
             prediction_units="decay_rate",
+            provenance_manifest=clean_manifest,
         )
     with pytest.raises(ValueError, match="Incompatible units"):
         evaluate_external_aubp_stability_benchmark(
@@ -329,6 +608,7 @@ def test_external_aubp_stability_benchmark_gse157052_and_dataset_ev2():
             pred_gse,
             prediction_units="delta_decay_rate",
             unit_scale=-1.0,
+            provenance_manifest=clean_manifest,
         )
     with pytest.raises(ValueError, match="Silent unit conversion"):
         evaluate_external_aubp_stability_benchmark(
@@ -336,6 +616,7 @@ def test_external_aubp_stability_benchmark_gse157052_and_dataset_ev2():
             obs_gse,
             pred_gse,
             prediction_units="ln_half_life_fold_change",
+            provenance_manifest=clean_manifest,
         )
 
     pred_ln = {g: val * math.log(2.0) for g, val in pred_gse.items()}
@@ -345,6 +626,7 @@ def test_external_aubp_stability_benchmark_gse157052_and_dataset_ev2():
         pred_ln,
         prediction_units="ln_half_life_fold_change",
         unit_scale=1.0 / math.log(2.0),
+        provenance_manifest=clean_manifest,
     )
     assert res_ln.mae == pytest.approx(res_gse.mae, abs=1e-10)
 
@@ -360,29 +642,38 @@ def test_external_aubp_stability_benchmark_gse157052_and_dataset_ev2():
     pred_3h = {g: float(obs_3h[g] + rng.normal(0.0, 0.09)) for g in genes_mouse}
     pred_6h = {g: float(obs_6h[g] + rng.normal(0.0, 0.09)) for g in genes_mouse}
 
+    ev2_manifest = CalibrationProvenanceManifest(
+        manifest_id="ev2_cal_manifest_v1",
+        revision="r1",
+        training_accessions=("GSE157052",),
+        calibration_accessions=("ENCSR000EEO",),
+        feature_source_accessions=("GENCODE_VM25_3UTR",),
+    )
     ev2_res = evaluate_mouse_ttp_timepoints_separately(
         obs_3h,
         obs_6h,
         pred_3h,
         pred_6h,
-        calibration_provenance_studies=["GSE157052"],
+        provenance_manifest=ev2_manifest,
         seed=42,
     )
     assert set(ev2_res.keys()) == {"3h", "6h"}
     assert ev2_res["3h"].assay_timepoint == "3h"
     assert ev2_res["6h"].assay_timepoint == "6h"
+    assert ev2_res["3h"].calibration_holdout_verified is True
     assert ev2_res["3h"].zero_effect_mae != pytest.approx(ev2_res["6h"].zero_effect_mae)
     assert ev2_res["3h"].mae < ev2_res["3h"].zero_effect_mae
     assert ev2_res["6h"].mae < ev2_res["6h"].zero_effect_mae
 
-    with pytest.raises(ValueError, match="Calibration holdout violation"):
-        evaluate_mouse_ttp_timepoints_separately(
-            obs_3h,
-            obs_6h,
-            pred_3h,
-            pred_6h,
-            calibration_provenance_studies=["Dataset_EV2"],
-        )
+    for bad_ev2_acc in ("Dataset_EV2", "GSE63466", "GSE63468"):
+        with pytest.raises(ValueError, match="Calibration holdout violation"):
+            evaluate_mouse_ttp_timepoints_separately(
+                obs_3h,
+                obs_6h,
+                pred_3h,
+                pred_6h,
+                calibration_provenance_studies=[bad_ev2_acc],
+            )
 
     pooled_spec = ExternalAUBPStudySpec(
         study_accession="Dataset_EV2",
@@ -430,19 +721,33 @@ def test_clip_prior_ablation_degree_matched_permutation_leakage_and_liftover():
         ("ELAVL1", f"G{i:02d}") for i in range(8, 16)
     } | {("KHSRP", f"G{i:02d}") for i in range(16, 20)}
 
-    # Motif edges cover only half of positives + some false positives
+    # Motif edges cover only half of positives + some false positives (typed by species/assembly)
     motif_edges = []
     for i, (r, g) in enumerate(sorted(pos_pairs)):
         if i % 2 == 0:
             motif_edges.append(
-                {"regulator": r, "gene": g, "weight": 0.40, "evidence_tier": "motif_heuristic"}
+                {
+                    "regulator": r,
+                    "gene": g,
+                    "weight": 0.40,
+                    "evidence_tier": "motif_heuristic",
+                    "species": "mouse" if r == "ZFP36" else "human",
+                    "assembly": "mm10" if r == "ZFP36" else "hg38",
+                }
             )
     for r, g in [("ZFP36", "G21"), ("ELAVL1", "G22"), ("KHSRP", "G23"), ("ZFP36", "G20")]:
         motif_edges.append(
-            {"regulator": r, "gene": g, "weight": 0.35, "evidence_tier": "motif_heuristic"}
+            {
+                "regulator": r,
+                "gene": g,
+                "weight": 0.35,
+                "evidence_tier": "motif_heuristic",
+                "species": "mouse" if r == "ZFP36" else "human",
+                "assembly": "mm10" if r == "ZFP36" else "hg38",
+            }
         )
 
-    # CLIP edges carry full provenance and cover remaining/strong positives
+    # CLIP edges carry full provenance, liftover outcomes, and cover remaining/strong positives
     clip_edges = [
         {
             "regulator": r,
@@ -452,15 +757,25 @@ def test_clip_prior_ablation_degree_matched_permutation_leakage_and_liftover():
             "assay": "eCLIP" if r == "ELAVL1" else "HITS-CLIP",
             "species": "mouse" if r == "ZFP36" else "human",
             "assembly": "mm9->mm10" if r == "ZFP36" else "hg38",
+            "liftover_status": "mapped" if r == "ZFP36" else "native",
             "accession": "GSE60043" if r == "ZFP36" else "ENCSR000EEO",
             "context": "BMDM_LPS" if r == "ZFP36" else "K562",
         }
         for (r, g) in sorted(pos_pairs)
     ]
 
-    held_out_targets = {
-        (r, g): (1.0 if (r, g) in pos_pairs else 0.0) for r in regs for g in genes
-    }
+    held_out_targets = [
+        {
+            "species": "mouse" if r == "ZFP36" else "human",
+            "assembly": "mm10" if r == "ZFP36" else "hg38",
+            "context": "BMDM_LPS" if r == "ZFP36" else "K562",
+            "regulator": r,
+            "gene": g,
+            "label": 1.0 if (r, g) in pos_pairs else 0.0,
+        }
+        for r in regs
+        for g in genes
+    ]
 
     # 3. mm9->mm10 strand-aware liftover audit (mapped + ambiguous + dropped == total)
     intervals = [
@@ -569,40 +884,327 @@ def test_clip_prior_ablation_degree_matched_permutation_leakage_and_liftover():
         dtype=torch.long,
     )
     hd[et].edge_metadata = [
-        {"evidence_tier": "motif_heuristic"},
+        {"evidence_tier": "motif_heuristic", "species": "mouse", "assembly": "mm10"},
         {
             "evidence_tier": "experimental_matching_context",
             "assay": "HITS-CLIP",
             "species": "mouse",
             "assembly": "mm10",
+            "liftover_status": "native",
             "accession": "GSE60043",
             "context": "BMDM",
         },
-        {"evidence_tier": "motif_heuristic"},
+        {"evidence_tier": "motif_heuristic", "species": "human", "assembly": "hg38"},
         {
             "evidence_tier": "experimental_matching_context",
             "assay": "eCLIP",
             "species": "human",
             "assembly": "hg38",
+            "liftover_status": "native",
             "accession": "ENCSR000EEO",
             "context": "K562",
         },
     ]
-    hd_targets = {
-        ("ZFP36", "G00"): 1.0,
-        ("ZFP36", "G01"): 1.0,
-        ("ZFP36", "G08"): 0.0,
-        ("ZFP36", "G09"): 0.0,
-        ("ELAVL1", "G08"): 1.0,
-        ("ELAVL1", "G09"): 1.0,
-        ("ELAVL1", "G00"): 0.0,
-        ("ELAVL1", "G01"): 0.0,
-    }
+    hd_targets = [
+        {"species": "mouse", "assembly": "mm10", "context": "BMDM", "regulator": "ZFP36", "gene": "G00", "label": 1.0},
+        {"species": "mouse", "assembly": "mm10", "context": "BMDM", "regulator": "ZFP36", "gene": "G01", "label": 1.0},
+        {"species": "mouse", "assembly": "mm10", "context": "BMDM", "regulator": "ZFP36", "gene": "G08", "label": 0.0},
+        {"species": "mouse", "assembly": "mm10", "context": "BMDM", "regulator": "ZFP36", "gene": "G09", "label": 0.0},
+        {"species": "human", "assembly": "hg38", "context": "K562", "regulator": "ELAVL1", "gene": "G08", "label": 1.0},
+        {"species": "human", "assembly": "hg38", "context": "K562", "regulator": "ELAVL1", "gene": "G09", "label": 1.0},
+        {"species": "human", "assembly": "hg38", "context": "K562", "regulator": "ELAVL1", "gene": "G00", "label": 0.0},
+        {"species": "human", "assembly": "hg38", "context": "K562", "regulator": "ELAVL1", "gene": "G01", "label": 0.0},
+    ]
     hd_res = evaluate_clip_prior_ablation(
         hd, hd_targets, held_out_study_accession="GSE_OTHER", n_permutations=4, seed=42
     )
     assert hd_res.n_motif_edges == 2 and hd_res.n_clip_edges == 2
     assert hd[et].edge_index.device.type == "cpu"
+
+
+def test_clip_ablation_mixed_species_liftover_context_and_orthology_codex_p1_7():
+    # Codex P1 #7 negative test: murine mm10 BMDM ELAVL1->ACTB edge vs human hg38 K562 targets.
+    human_targets = [
+        {
+            "species": "human",
+            "assembly": "hg38",
+            "context": "K562",
+            "regulator": "ELAVL1",
+            "gene": "ACTB",
+            "label": 1.0,
+        },
+        {
+            "species": "human",
+            "assembly": "hg38",
+            "context": "K562",
+            "regulator": "ELAVL1",
+            "gene": "GAPDH",
+            "label": 0.0,
+        },
+    ]
+    mouse_clip_edge = [
+        {
+            "regulator": "ELAVL1",
+            "gene": "ACTB",
+            "weight": 1.0,
+            "evidence_tier": "experimental_matching_context",
+            "assay": "iCLIP",
+            "species": "mouse",
+            "assembly": "mm10",
+            "liftover_status": "native",
+            "accession": "GSE_MOUSE_BMDM",
+            "context": "BMDM",
+        }
+    ]
+    # 1. Mixed-species murine edge MUST NOT raise human motif+CLIP AUROC above baseline 0.5
+    mixed_res = evaluate_clip_prior_ablation(
+        [],
+        human_targets,
+        held_out_study_accession="GSE_HUMAN_K562_HOLDOUT",
+        clip_edges=mouse_clip_edge,
+        n_permutations=4,
+        seed=42,
+    )
+    assert mixed_res.motif_only.auroc == pytest.approx(0.5)
+    assert mixed_res.motif_plus_clip.auroc == pytest.approx(0.5)
+    assert mixed_res.edge_provenance_summary["n_clip_edges_scored_same_species"] == 0
+    assert mixed_res.edge_provenance_summary["n_clip_edges_excluded_species_mismatch"] == 1
+    assert mixed_res.cross_species_motif_plus_clip is None
+
+    # 2. Explicit cross-species orthology map creates a SEPARATE arm without contaminating same-species arm
+    ortho_map = VersionedOrthologyMap(
+        map_id="mm10_to_hg38_probe",
+        version="v1.0",
+        source_taxon_id="mouse",
+        target_taxon_id="human",
+        source_assembly="mm10",
+        target_assembly="hg38",
+        regulator_pairs={"ELAVL1": ("ELAVL1",)},
+        gene_pairs={"ACTB": ("ACTB",)},
+    )
+    xs_res = evaluate_clip_prior_ablation(
+        [],
+        human_targets,
+        held_out_study_accession="GSE_HUMAN_K562_HOLDOUT",
+        clip_edges=mouse_clip_edge,
+        allowed_contexts=("K562", "BMDM"),
+        cross_species_orthology_map=ortho_map,
+        n_permutations=4,
+        seed=42,
+    )
+    assert xs_res.motif_plus_clip.auroc == pytest.approx(0.5)
+    assert xs_res.cross_species_motif_plus_clip is not None
+    assert xs_res.cross_species_motif_plus_clip.auroc == pytest.approx(1.0)
+    assert xs_res.cross_species_orthology_summary["n_projected_edges"] == 1
+
+    # 3. Same-species assembly mismatch (hg19 vs hg38), context mismatch (HeLa vs K562),
+    # versioned ID mismatch (.15 vs .16), and ambiguous/dropped liftover outcomes are excluded
+    filtered_edges = [
+        {
+            "regulator": "ELAVL1",
+            "gene": "ACTB",
+            "weight": 1.0,
+            "evidence_tier": "experimental_matching_context",
+            "assay": "eCLIP",
+            "species": "human",
+            "assembly": "hg19",
+            "accession": "ENCSR_HG19",
+            "context": "K562",
+        },
+        {
+            "regulator": "ELAVL1",
+            "gene": "ACTB",
+            "weight": 1.0,
+            "evidence_tier": "experimental_matching_context",
+            "assay": "eCLIP",
+            "species": "human",
+            "assembly": "hg38",
+            "accession": "ENCSR_HELA",
+            "context": "HeLa",
+        },
+        {
+            "regulator": "ELAVL1",
+            "gene": "ACTB",
+            "weight": 1.0,
+            "evidence_tier": "experimental_matching_context",
+            "assay": "eCLIP",
+            "species": "human",
+            "assembly": "mm9->hg38",
+            "liftover_status": "ambiguous",
+            "accession": "ENCSR_AMB",
+            "context": "K562",
+        },
+        {
+            "regulator": "ELAVL1",
+            "gene": "ACTB",
+            "weight": 1.0,
+            "evidence_tier": "experimental_matching_context",
+            "assay": "eCLIP",
+            "species": "human",
+            "assembly": "hg19->hg38",
+            "liftover_status": "dropped",
+            "accession": "ENCSR_DROP",
+            "context": "K562",
+        },
+    ]
+    filt_res = evaluate_clip_prior_ablation(
+        [],
+        human_targets,
+        held_out_study_accession="GSE_HUMAN_K562_HOLDOUT",
+        clip_edges=filtered_edges,
+        n_permutations=2,
+        seed=42,
+    )
+    assert filt_res.motif_plus_clip.auroc == pytest.approx(0.5)
+    assert filt_res.edge_provenance_summary["n_clip_edges_scored_same_species"] == 0
+    assert filt_res.edge_provenance_summary["n_clip_edges_excluded_assembly_mismatch"] == 1
+    assert filt_res.edge_provenance_summary["n_clip_edges_excluded_context_mismatch"] == 1
+    assert filt_res.edge_provenance_summary["n_clip_edges_excluded_liftover"] == 2
+
+    # Versioned Ensembl ID mismatch does not join
+    ver_targets = [
+        {
+            "species": "human",
+            "assembly": "hg38",
+            "context": "K562",
+            "regulator": "ELAVL1",
+            "regulator_id": "ENSG00000066044.16",
+            "gene": "ACTB",
+            "gene_id": "ENSG00000075624.16",
+            "label": 1.0,
+        },
+        {
+            "species": "human",
+            "assembly": "hg38",
+            "context": "K562",
+            "regulator": "ELAVL1",
+            "regulator_id": "ENSG00000066044.16",
+            "gene": "GAPDH",
+            "gene_id": "ENSG00000111640.15",
+            "label": 0.0,
+        },
+    ]
+    ver_edge = [
+        {
+            "regulator": "ELAVL1",
+            "regulator_id": "ENSG00000066044.16",
+            "gene": "ACTB",
+            "gene_id": "ENSG00000075624.15",
+            "weight": 1.0,
+            "evidence_tier": "experimental_matching_context",
+            "assay": "eCLIP",
+            "species": "human",
+            "assembly": "hg38",
+            "accession": "ENCSR_OLD_VER",
+            "context": "K562",
+        }
+    ]
+    ver_res = evaluate_clip_prior_ablation(
+        [],
+        ver_targets,
+        held_out_study_accession="GSE_VER_HOLDOUT",
+        clip_edges=ver_edge,
+        n_permutations=2,
+        seed=42,
+    )
+    assert ver_res.motif_plus_clip.auroc == pytest.approx(0.5)
+
+    # Bare untyped {(reg, gene): label} target dicts are rejected
+    with pytest.raises(ValueError, match="Typed join keys required"):
+        evaluate_clip_prior_ablation(
+            [],
+            {("ELAVL1", "ACTB"): 1.0, ("ELAVL1", "GAPDH"): 0.0},
+            held_out_study_accession="GSE_HUMAN_K562_HOLDOUT",
+            clip_edges=mouse_clip_edge,
+        )
+
+    # Canonicalized accession leakage rejects GSM4751731 edge when holding out GSE157052
+    leaked_gsm_edge = [dict(mouse_clip_edge[0], species="human", assembly="hg38", context="K562", accession="GSM4751731")]
+    with pytest.raises(ValueError, match="Held-out study peak/target leakage detected"):
+        evaluate_clip_prior_ablation(
+            [],
+            human_targets,
+            held_out_study_accession="GSE157052",
+            clip_edges=leaked_gsm_edge,
+        )
+
+
+def test_clip_ablation_paired_bootstrap_uses_all_permutations_codex_p2_8(monkeypatch):
+    # Codex P2 #8 regression: two differing permutation draws where draw 0 equals CLIP scores
+    # (delta=0) and draw 1 inverts scores on positives/negatives. Bootstrap CIs must subtract the
+    # mean across ALL null permutations in every paired resample (never collapse to (0, 0)).
+    from utrnnet.evaluation import external_aubp_benchmark as mod
+
+    pos_genes = [f"P{i}" for i in range(6)]
+    neg_genes = [f"N{i}" for i in range(6)]
+    targets = [
+        {"species": "human", "assembly": "hg38", "context": "K562", "regulator": "ELAVL1", "gene": g, "label": 1.0}
+        for g in pos_genes
+    ] + [
+        {"species": "human", "assembly": "hg38", "context": "K562", "regulator": "ELAVL1", "gene": g, "label": 0.0}
+        for g in neg_genes
+    ]
+    clip_edges = [
+        {
+            "regulator": "ELAVL1",
+            "gene": g,
+            "weight": 0.9,
+            "evidence_tier": "experimental_matching_context",
+            "assay": "eCLIP",
+            "species": "human",
+            "assembly": "hg38",
+            "liftover_status": "native",
+            "accession": "ENCSR000EEO",
+            "context": "K562",
+        }
+        for g in pos_genes
+    ]
+
+    draw_counter = {"i": 0}
+
+    def _fake_perm(edge_weights, *, candidate_genes=None, seed=42, n_swaps_multiplier=25):
+        idx = draw_counter["i"]
+        draw_counter["i"] += 1
+        if idx == 0:
+            # First draw matches CLIP exactly -> delta=0 if only draw 0 were used
+            return dict(edge_weights), True
+        # Second draw assigns weights mostly to negatives -> strong positive delta
+        return {("ELAVL1", g): 0.9 for g in neg_genes[:4]} | {("ELAVL1", g): 0.9 for g in pos_genes[:2]}, True
+
+    monkeypatch.setattr(mod, "degree_matched_permute_edges", _fake_perm)
+
+    res = evaluate_clip_prior_ablation(
+        [],
+        targets,
+        held_out_study_accession="GSE_BOOT_HOLDOUT",
+        clip_edges=clip_edges,
+        resampling_unit="gene",
+        n_permutations=2,
+        n_bootstrap=400,
+        seed=42,
+    )
+    assert res.resampling_unit == "gene"
+    assert res.n_resampling_units == 12
+    assert res.delta_auroc_clip_vs_perm > 0.20
+    assert res.delta_auprc_clip_vs_perm > 0.20
+    auroc_ci = res.paired_delta_ci_95["delta_auroc_clip_vs_perm"]
+    auprc_ci = res.paired_delta_ci_95["delta_auprc_clip_vs_perm"]
+    assert auroc_ci != (0.0, 0.0)
+    assert auprc_ci != (0.0, 0.0)
+    assert auroc_ci[0] > 0.0 and auroc_ci[0] <= res.delta_auroc_clip_vs_perm <= auroc_ci[1]
+    assert auprc_ci[0] > 0.0 and auprc_ci[0] <= res.delta_auprc_clip_vs_perm <= auprc_ci[1]
+
+    # Cluster resampling unit validation
+    with pytest.raises(ValueError, match="requires non-empty resampling_group"):
+        evaluate_clip_prior_ablation(
+            [],
+            targets,
+            held_out_study_accession="GSE_BOOT_HOLDOUT",
+            clip_edges=clip_edges,
+            resampling_unit="cluster",
+            n_permutations=1,
+            n_bootstrap=10,
+        )
 
 
 def test_ifibyne_validation_report_mechanistic_prior_provenance_distinction(tmp_path: Path):
@@ -677,10 +1279,18 @@ def test_wrapper_callable_predictors_dataframe_aubp_and_stability_ablation():
         {"gene_symbol": ["G1", "G2", "G3", "G4"], "log2_half_life_fold_change": [-0.9, -0.7, -0.5, -0.3]}
     )
     pred_df = pd.DataFrame({"gene_symbol": ["G1", "G2", "G3", "G4"], "predicted_effect": [-0.85, -0.65, -0.45, -0.25]})
+    df_manifest = CalibrationProvenanceManifest(
+        manifest_id="df_cal_manifest_v1",
+        revision="r1",
+        training_accessions=("ENCSR000EEO",),
+        calibration_accessions=("POSTAR3_CLIP_0012",),
+        feature_source_accessions=("GENCODE_V44_3UTR",),
+    )
     df_res = evaluate_external_aubp_stability_benchmark(
         GSE157052_ELAVL1_STUDY,
         obs_df,
         pred_df,
+        provenance_manifest=df_manifest,
         seed=42,
     )
     assert df_res.n_genes_evaluated == 4
@@ -695,8 +1305,8 @@ def test_wrapper_callable_predictors_dataframe_aubp_and_stability_ablation():
     assert set(p_single.keys()) != set(single_reg.keys())
 
     stab_edges = [
-        {"regulator": "ZFP36", "gene": "Tnf", "weight": 0.4, "evidence_tier": "motif_heuristic"},
-        {"regulator": "ELAVL1", "gene": "Stat3", "weight": 0.4, "evidence_tier": "motif_heuristic"},
+        {"regulator": "ZFP36", "gene": "Tnf", "weight": 0.4, "evidence_tier": "motif_heuristic", "species": "mouse", "assembly": "mm10"},
+        {"regulator": "ELAVL1", "gene": "Stat3", "weight": 0.4, "evidence_tier": "motif_heuristic", "species": "human", "assembly": "hg38"},
         {
             "regulator": "ZFP36",
             "gene": "Lif",
@@ -705,6 +1315,7 @@ def test_wrapper_callable_predictors_dataframe_aubp_and_stability_ablation():
             "assay": "PAR-CLIP",
             "species": "mouse",
             "assembly": "mm10",
+            "liftover_status": "native",
             "accession": "POSTAR3_CLIP_0045",
             "context": "HEK293",
         },
@@ -716,22 +1327,23 @@ def test_wrapper_callable_predictors_dataframe_aubp_and_stability_ablation():
             "assay": "eCLIP",
             "species": "human",
             "assembly": "hg38",
+            "liftover_status": "native",
             "accession": "ENCSR000EEO",
             "context": "K562",
         },
     ]
     stab_targets = pd.DataFrame(
         [
-            {"regulator": "ZFP36", "gene": "Tnf", "stability_effect": 0.8},
-            {"regulator": "ZFP36", "gene": "Lif", "stability_effect": 1.2},
-            {"regulator": "ZFP36", "gene": "Stat3", "stability_effect": 0.01},
-            {"regulator": "ZFP36", "gene": "Ifitm3", "stability_effect": 0.02},
-            {"regulator": "ZFP36", "gene": "Actb", "stability_effect": 0.0},
-            {"regulator": "ELAVL1", "gene": "Stat3", "stability_effect": -0.8},
-            {"regulator": "ELAVL1", "gene": "Ifitm3", "stability_effect": -1.2},
-            {"regulator": "ELAVL1", "gene": "Tnf", "stability_effect": -0.01},
-            {"regulator": "ELAVL1", "gene": "Lif", "stability_effect": -0.02},
-            {"regulator": "ELAVL1", "gene": "Actb", "stability_effect": 0.0},
+            {"species": "mouse", "assembly": "mm10", "context": "HEK293", "regulator": "ZFP36", "gene": "Tnf", "stability_effect": 0.8},
+            {"species": "mouse", "assembly": "mm10", "context": "HEK293", "regulator": "ZFP36", "gene": "Lif", "stability_effect": 1.2},
+            {"species": "mouse", "assembly": "mm10", "context": "HEK293", "regulator": "ZFP36", "gene": "Stat3", "stability_effect": 0.01},
+            {"species": "mouse", "assembly": "mm10", "context": "HEK293", "regulator": "ZFP36", "gene": "Ifitm3", "stability_effect": 0.02},
+            {"species": "mouse", "assembly": "mm10", "context": "HEK293", "regulator": "ZFP36", "gene": "Actb", "stability_effect": 0.0},
+            {"species": "human", "assembly": "hg38", "context": "K562", "regulator": "ELAVL1", "gene": "Stat3", "stability_effect": -0.8},
+            {"species": "human", "assembly": "hg38", "context": "K562", "regulator": "ELAVL1", "gene": "Ifitm3", "stability_effect": -1.2},
+            {"species": "human", "assembly": "hg38", "context": "K562", "regulator": "ELAVL1", "gene": "Tnf", "stability_effect": -0.01},
+            {"species": "human", "assembly": "hg38", "context": "K562", "regulator": "ELAVL1", "gene": "Lif", "stability_effect": -0.02},
+            {"species": "human", "assembly": "hg38", "context": "K562", "regulator": "ELAVL1", "gene": "Actb", "stability_effect": 0.0},
         ]
     )
     stab_res = evaluate_clip_prior_ablation(

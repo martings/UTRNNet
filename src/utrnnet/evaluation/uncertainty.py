@@ -6,6 +6,7 @@ import datetime as dt
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 from typing import TYPE_CHECKING, Any, Literal, Mapping, Sequence
 import warnings
@@ -154,6 +155,67 @@ def _paired_block_sign_flip_p_value(
     return float((1 + count) / (1 + n_perm))
 
 
+def _paired_block_median_permutation_p_value(
+    m_groups: list[np.ndarray],
+    b_groups: list[np.ndarray],
+    *,
+    higher_is_better: bool,
+    alternative: Literal["greater", "two-sided"],
+    n_perm: int,
+    rng: np.random.Generator,
+) -> float:
+    """Exact (B<=12) or Monte Carlo paired block-swap permutation p-value for the median difference."""
+    n_blocks = len(m_groups)
+    if n_blocks <= 1:
+        return 1.0
+
+    # Pre-pack groups into contiguous buffers with slices to avoid repeated allocations per permutation
+    m_all = np.concatenate(m_groups)
+    b_all = np.concatenate(b_groups)
+    obs_delta = float(np.median(m_all) - np.median(b_all))
+    obs_imp = obs_delta if higher_is_better else -obs_delta
+
+    slices: list[slice] = []
+    offset = 0
+    for mg in m_groups:
+        n_g = int(mg.shape[0])
+        slices.append(slice(offset, offset + n_g))
+        offset += n_g
+
+    pm = np.empty_like(m_all)
+    pb = np.empty_like(b_all)
+
+    def _eval_swap(mask_flags: Sequence[int] | np.ndarray) -> bool:
+        for j, sl in enumerate(slices):
+            if mask_flags[j]:
+                pm[sl] = b_groups[j]
+                pb[sl] = m_groups[j]
+            else:
+                pm[sl] = m_groups[j]
+                pb[sl] = b_groups[j]
+        perm_delta = float(np.median(pm) - np.median(pb))
+        if alternative == "greater":
+            perm_imp = perm_delta if higher_is_better else -perm_delta
+            return perm_imp >= obs_imp - 1e-12
+        return abs(perm_delta) >= abs(obs_delta) - 1e-12
+
+    if n_blocks <= 12:
+        n_total = 1 << n_blocks
+        exceed = 0
+        for mask in range(n_total):
+            flags = [(mask >> j) & 1 for j in range(n_blocks)]
+            if _eval_swap(flags):
+                exceed += 1
+        return float(exceed / n_total)
+
+    swaps = rng.integers(0, 2, size=(n_perm, n_blocks), dtype=np.int8)
+    exceed = 0
+    for pi in range(n_perm):
+        if _eval_swap(swaps[pi]):
+            exceed += 1
+    return float((1 + exceed) / (1 + n_perm))
+
+
 def paired_block_bootstrap_ci(
     model_values: Sequence[float] | np.ndarray,
     baseline_values: Sequence[float] | np.ndarray,
@@ -264,6 +326,14 @@ def paired_block_bootstrap_ci(
             boot_m = (counts @ block_m_wsums) / np.maximum(tot_w, 1e-12)
             boot_b = (counts @ block_b_wsums) / np.maximum(tot_w, 1e-12)
             boot_deltas = boot_m - boot_b
+            perm_p = _paired_block_sign_flip_p_value(
+                block_deltas,
+                block_w_sums,
+                higher_is_better=higher_is_better,
+                alternative=alternative,
+                n_perm=max(int(n_boot), 2000),
+                rng=rng,
+            )
         else:
             m_groups = [m_v[blk_idx == i] for i in range(n_blocks)]
             b_groups = [b_v[blk_idx == i] for i in range(n_blocks)]
@@ -274,15 +344,14 @@ def paired_block_bootstrap_ci(
                 ms = np.concatenate([m_groups[j] for j in sel])
                 bs = np.concatenate([b_groups[j] for j in sel])
                 boot_deltas[bi] = float(np.median(ms) - np.median(bs))
-
-        perm_p = _paired_block_sign_flip_p_value(
-            block_deltas,
-            block_w_sums,
-            higher_is_better=higher_is_better,
-            alternative=alternative,
-            n_perm=max(int(n_boot), 2000),
-            rng=rng,
-        )
+            perm_p = _paired_block_median_permutation_p_value(
+                m_groups,
+                b_groups,
+                higher_is_better=higher_is_better,
+                alternative=alternative,
+                n_perm=max(int(n_boot), 2000),
+                rng=rng,
+            )
 
     alpha = 1.0 - float(ci)
     ci_low = float(np.quantile(boot_deltas, alpha / 2.0))
@@ -805,10 +874,12 @@ class UpstreamInputProvenance:
     """Epistemic forecast regime classification for one upstream longitudinal artifact."""
 
     input_name: str
-    regime: Literal["transductive", "strict_source_forecast"]
+    regime: Literal["transductive", "strict_source_forecast", "unverified_missing_provenance"]
     fit_epochs: list[int]
     held_out_epochs: list[int]
     overlapping_epochs: list[int]
+    future_epochs_relative_to_origin: list[int] = field(default_factory=list)
+    future_epochs_by_eval_step: dict[str, list[int]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -818,7 +889,7 @@ class LongitudinalProvenanceAudit:
     audit_version: str
     split_name: str
     allow_cell_level_pairing: bool
-    overall_regime: Literal["transductive", "strict_source_forecast"]
+    overall_regime: Literal["transductive", "strict_source_forecast", "unverified_missing_provenance"]
     is_transductive: bool
     is_strict_source_forecast: bool
     held_out_epochs: list[int]
@@ -875,16 +946,18 @@ def _extract_report_payload(report: LongitudinalBenchmarkReport | Mapping[str, A
     return asdict(report)
 
 
+_STEP_EPOCH_RE = re.compile(r"^[Ee]?(\d+)$")
+
+
 def _parse_step_epochs(step_id: str) -> tuple[int, int] | None:
     if "_to_" not in step_id:
         return None
-    parts = step_id.split("_to_", 1)
-    try:
-        src_ep = int(parts[0].lstrip("Ee"))
-        tgt_ep = int(parts[1].lstrip("Ee"))
-        return src_ep, tgt_ep
-    except ValueError:
+    src_raw, tgt_raw = step_id.split("_to_", 1)
+    m_src = _STEP_EPOCH_RE.match(src_raw.strip())
+    m_tgt = _STEP_EPOCH_RE.match(tgt_raw.strip())
+    if m_src is None or m_tgt is None:
         return None
+    return int(m_src.group(1)), int(m_tgt.group(1))
 
 
 def _compare_wot_vs_cellrank(
@@ -987,17 +1060,70 @@ def build_longitudinal_provenance_audit(
     uncertainty_unit: str = "biological_replicate_or_library_block",
     *,
     strict_uncertainty_unit: bool = False,
+    strict: bool = False,
 ) -> LongitudinalProvenanceAudit:
-    """Audit longitudinal forecast regime (transductive vs strict source forecast) and separate one-step vs rollout."""
+    """Audit longitudinal forecast regime (transductive vs strict source forecast) and separate one-step vs rollout.
+
+    Enforces:
+    - Non-empty declared split (`train_steps`, `eval_steps`, `held_out_epochs`) and explicit upstream fit epochs.
+      Missing/unparseable provenance raises `ValueError` when `strict=True`, or is marked
+      `"unverified_missing_provenance"` when `strict=False` (never `"strict_source_forecast"`).
+    - Zero overlap between `held_out_epochs` and any epoch referenced in `train_steps` (always raises `ValueError`).
+    - Every upstream artifact (`wot_couplings`, `manifold_embeddings`, `cellrank2_kernel`) is checked against each
+      forecast origin `src` in `eval_steps`: any fit epoch `> src` (even if distinct from the scored target epoch)
+      classifies the artifact as `"transductive"`.
+    """
     payload = _extract_report_payload(report)
     if payload.get("allow_cell_level_pairing", False):
         raise ValueError("Longitudinal report violates allow_cell_level_pairing=False!")
 
-    resolved_held_out = sorted({int(e) for e in (held_out_epochs if held_out_epochs is not None else payload.get("held_out_epochs", []))})
+    raw_held_out = held_out_epochs if held_out_epochs is not None else payload.get("held_out_epochs")
+    resolved_held_out = sorted({int(e) for e in raw_held_out}) if raw_held_out is not None else []
     held_set = set(resolved_held_out)
 
+    eval_steps = [str(s) for s in (payload.get("eval_steps") or [])]
+    train_steps = [str(s) for s in (payload.get("train_steps") or [])]
+
     notes: list[str] = []
-    default_all_epochs = list(range(8))
+    missing_reasons: list[str] = []
+
+    if not train_steps:
+        missing_reasons.append("train_steps is missing or empty")
+    if not eval_steps:
+        missing_reasons.append("eval_steps is missing or empty")
+    if not resolved_held_out:
+        missing_reasons.append("held_out_epochs is missing or empty")
+
+    train_epochs: set[int] = set()
+    unparseable_train_steps: list[str] = []
+    for st in train_steps:
+        parsed = _parse_step_epochs(st)
+        if parsed is None:
+            unparseable_train_steps.append(st)
+        else:
+            train_epochs.update(parsed)
+    if unparseable_train_steps:
+        missing_reasons.append(f"unparseable train_steps: {unparseable_train_steps}")
+
+    parsed_eval_steps: list[tuple[str, int, int]] = []
+    unparseable_eval_steps: list[str] = []
+    for st in eval_steps:
+        parsed = _parse_step_epochs(st)
+        if parsed is None:
+            unparseable_eval_steps.append(st)
+        else:
+            parsed_eval_steps.append((st, parsed[0], parsed[1]))
+    if unparseable_eval_steps:
+        missing_reasons.append(f"unparseable eval_steps: {unparseable_eval_steps}")
+
+    # Always reject any held-out epoch that appears in model training transitions
+    train_held_overlap = sorted(train_epochs & held_set)
+    if train_held_overlap:
+        raise ValueError(
+            f"Longitudinal split leakage violation: held-out epoch(s) {train_held_overlap} "
+            f"appear in model train_steps {train_steps}."
+        )
+
     input_specs = (
         ("wot_couplings", wot_fit_epochs),
         ("manifold_embeddings", embedding_fit_epochs),
@@ -1006,40 +1132,91 @@ def build_longitudinal_provenance_audit(
     upstream_inputs: dict[str, UpstreamInputProvenance] = {}
     for input_name, epochs_arg in input_specs:
         if epochs_arg is None:
-            fit_list = list(default_all_epochs)
+            missing_reasons.append(f"{input_name}: fit_epochs unspecified")
             notes.append(
-                f"{input_name}: fit_epochs unspecified; conservatively assuming global 8-epoch fit {fit_list}."
+                f"{input_name}: fit_epochs unspecified; cannot verify strict source forecast."
             )
-        else:
-            fit_list = sorted({int(e) for e in epochs_arg})
+            upstream_inputs[input_name] = UpstreamInputProvenance(
+                input_name=input_name,
+                regime="unverified_missing_provenance",
+                fit_epochs=[],
+                held_out_epochs=resolved_held_out,
+                overlapping_epochs=[],
+                future_epochs_relative_to_origin=[],
+                future_epochs_by_eval_step={},
+            )
+            continue
+        fit_list = sorted({int(e) for e in epochs_arg})
+        if not fit_list:
+            missing_reasons.append(f"{input_name}: fit_epochs is empty")
+            notes.append(
+                f"{input_name}: fit_epochs is empty; cannot verify strict source forecast."
+            )
+            upstream_inputs[input_name] = UpstreamInputProvenance(
+                input_name=input_name,
+                regime="unverified_missing_provenance",
+                fit_epochs=[],
+                held_out_epochs=resolved_held_out,
+                overlapping_epochs=[],
+                future_epochs_relative_to_origin=[],
+                future_epochs_by_eval_step={},
+            )
+            continue
+
         overlap = sorted(set(fit_list) & held_set)
-        regime: Literal["transductive", "strict_source_forecast"] = (
-            "transductive" if overlap else "strict_source_forecast"
-        )
+        future_by_step: dict[str, list[int]] = {}
+        future_union: set[int] = set()
+        for st, src_ep, _tgt_ep in parsed_eval_steps:
+            step_future = sorted(e for e in fit_list if e > src_ep)
+            if step_future:
+                future_by_step[st] = step_future
+                future_union.update(step_future)
+        future_epochs = sorted(future_union)
+
+        if overlap or future_epochs:
+            regime: Literal["transductive", "strict_source_forecast", "unverified_missing_provenance"] = (
+                "transductive"
+            )
+            if future_epochs and not overlap:
+                notes.append(
+                    f"{input_name}: transductive due to future fit epoch(s) {future_epochs} "
+                    f"relative to eval forecast origin(s) {future_by_step}."
+                )
+        elif not resolved_held_out or not parsed_eval_steps or unparseable_eval_steps:
+            regime = "unverified_missing_provenance"
+        else:
+            regime = "strict_source_forecast"
+
         upstream_inputs[input_name] = UpstreamInputProvenance(
             input_name=input_name,
             regime=regime,
             fit_epochs=fit_list,
             held_out_epochs=resolved_held_out,
             overlapping_epochs=overlap,
+            future_epochs_relative_to_origin=future_epochs,
+            future_epochs_by_eval_step=future_by_step,
         )
 
+    if missing_reasons:
+        msg = "Missing or incomplete longitudinal provenance: " + "; ".join(missing_reasons)
+        if strict:
+            raise ValueError(msg)
+        notes.append(msg)
+
     is_transductive = any(u.regime == "transductive" for u in upstream_inputs.values())
-    overall_regime: Literal["transductive", "strict_source_forecast"] = (
-        "transductive" if is_transductive else "strict_source_forecast"
-    )
+    if missing_reasons:
+        overall_regime: Literal["transductive", "strict_source_forecast", "unverified_missing_provenance"] = (
+            "unverified_missing_provenance"
+        )
+    elif is_transductive:
+        overall_regime = "transductive"
+    else:
+        overall_regime = "strict_source_forecast"
 
     unit_ok, unit_warn = _validate_uncertainty_unit(uncertainty_unit)
     if not unit_ok and strict_uncertainty_unit:
         raise ValueError(unit_warn)
 
-    eval_steps = [str(s) for s in payload.get("eval_steps", [])]
-    train_steps = [str(s) for s in payload.get("train_steps", [])]
-    train_epochs = set()
-    for st in train_steps:
-        parsed = _parse_step_epochs(st)
-        if parsed is not None:
-            train_epochs.update(parsed)
     max_train_epoch = max(train_epochs) if train_epochs else -1
 
     interpolation_steps: list[str] = []
@@ -1139,7 +1316,7 @@ def build_longitudinal_provenance_audit(
         allow_cell_level_pairing=False,
         overall_regime=overall_regime,
         is_transductive=is_transductive,
-        is_strict_source_forecast=not is_transductive,
+        is_strict_source_forecast=(overall_regime == "strict_source_forecast"),
         held_out_epochs=resolved_held_out,
         train_steps=train_steps,
         eval_steps=eval_steps,

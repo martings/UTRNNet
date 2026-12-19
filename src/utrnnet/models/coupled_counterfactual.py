@@ -112,7 +112,11 @@ class CoupledCounterfactualTrajectory:
                 step.allow_cell_level_pairing,
                 context=f"CoupledCounterfactualStep:h{step.horizon_idx}",
             )
-        self.perturbation_spec = {str(k): float(v) for k, v in self.perturbation_spec.items()}
+        self.perturbation_spec, self.dt = _validate_finite_interventions(
+            self.perturbation_spec,
+            self.mode,
+            self.dt,
+        )
         if not str(self.validation_stage).strip():
             raise ValueError("validation_stage must be a non-empty string.")
 
@@ -266,6 +270,43 @@ def _temporary_eval_mode(*modules: nn.Module) -> Iterator[None]:
     finally:
         for m, was_training in prev_modes:
             m.train(was_training)
+
+
+_SUPPORTED_PERTURBATION_MODES: tuple[str, ...] = ("multiplier", "delta")
+
+
+def _coerce_finite_real(value: Any, *, name: str) -> float:
+    """Validate and convert a scalar value to a finite float, rejecting booleans and non-reals."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise ValueError(f"{name} must be a finite real number, got {value!r}.")
+    try:
+        out = float(value)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite real number, got {value!r}.") from exc
+    if not math.isfinite(out):
+        raise ValueError(f"{name} must be finite, got {value!r}.")
+    return out
+
+
+def _validate_finite_interventions(
+    perturbations: dict[str, float] | None,
+    mode: str,
+    dt: float,
+) -> tuple[dict[str, float], float]:
+    """Validate intervention mode, finite positive dt, and finite real perturbation dosages."""
+    if not isinstance(mode, str) or mode not in _SUPPORTED_PERTURBATION_MODES:
+        raise ValueError(f"Unsupported mode={mode!r}; expected 'multiplier' or 'delta'.")
+    dt_val = _coerce_finite_real(dt, name="dt")
+    if dt_val <= 0.0:
+        raise ValueError(f"dt must be finite and > 0, got {dt!r}.")
+    pert_spec: dict[str, float] = {}
+    if perturbations is not None:
+        if not hasattr(perturbations, "items"):
+            raise ValueError(f"perturbations must be a mapping or None, got {type(perturbations).__name__}.")
+        for k, v in perturbations.items():
+            key = str(k)
+            pert_spec[key] = _coerce_finite_real(v, name=f"perturbations[{key!r}]")
+    return pert_spec, dt_val
 
 
 def _integrate_step_with_dt(
@@ -489,6 +530,7 @@ class CoupledLongitudinalPerturbationRollout(nn.Module):
             allow_cell_level_pairing,
             context="CoupledLongitudinalPerturbationRollout.rollout",
         )
+        pert_spec, dt_val = _validate_finite_interventions(perturbations, mode, dt)
         assert_no_cell_level_pairing(
             getattr(anchor_batch, "allow_cell_level_pairing", False),
             context="CoupledLongitudinalPerturbationRollout.anchor_batch",
@@ -511,13 +553,6 @@ class CoupledLongitudinalPerturbationRollout(nn.Module):
             if not 0 <= ep < N_EPOCHS:
                 raise ValueError(f"Epoch index {ep} out of valid range [0, {N_EPOCHS - 1}].")
 
-        dt_val = float(dt)
-        if not math.isfinite(dt_val) or dt_val <= 0.0:
-            raise ValueError(f"dt must be finite and > 0, got {dt!r}.")
-        if mode not in ("multiplier", "delta"):
-            raise ValueError(f"Unsupported mode={mode!r}; expected 'multiplier' or 'delta'.")
-
-        pert_spec: dict[str, float] = {str(k): float(v) for k, v in (perturbations or {}).items()}
         vf_field = self.field
         vf_dev = _module_device(self.vector_field_model)
         pert_dev = _module_device(self.perturbation_model)
@@ -588,6 +623,10 @@ class CoupledLongitudinalPerturbationRollout(nn.Module):
             steps: list[CoupledCounterfactualStep] = []
             pert_state_vf = anchor_state_vf.clone()
             pert_reg_vf = build_perturbation_dosage(anchor_reg_vf, sc_vf, pert_spec, mode=mode)
+            if not torch.isfinite(pert_reg_vf).all():
+                raise ValueError(
+                    "Non-finite perturbed regulator dosage produced; intervention values may overflow tensor dtype."
+                )
 
             for h, ep_idx in enumerate(ep_seq):
                 base_state_h_vf = base_rollout.states[h]
@@ -609,6 +648,11 @@ class CoupledLongitudinalPerturbationRollout(nn.Module):
                             base_reg_h_vf, sc_vf, pert_spec, mode=mode
                         )
                         pert_reg_vf[:, intervened_indices] = pert_reg_target_vf[:, intervened_indices]
+                        if not torch.isfinite(pert_reg_vf[:, intervened_indices]).all():
+                            raise ValueError(
+                                "Non-finite perturbed regulator dosage produced; "
+                                "intervention values may overflow tensor dtype."
+                            )
 
                 # Isolate counterfactual dosage delta strictly to intervened regulators so non-intervened
                 # ODE coupling cannot bypass physical aUTR survival gating on unperturbed targets.
@@ -782,6 +826,7 @@ def simulate_coupled_longitudinal_perturbation(
         allow_cell_level_pairing,
         context="simulate_coupled_longitudinal_perturbation",
     )
+    pert_spec, dt_val = _validate_finite_interventions(perturbations, mode, dt)
     runner = CoupledLongitudinalPerturbationRollout(
         vector_field_model,
         perturbation_model,
@@ -791,9 +836,9 @@ def simulate_coupled_longitudinal_perturbation(
         scaffold,
         anchor_batch,
         epoch_sequence=epoch_sequence,
-        perturbations=perturbations,
+        perturbations=pert_spec,
         mode=mode,
-        dt=dt,
+        dt=dt_val,
         allow_cell_level_pairing=allow_cell_level_pairing,
     )
 

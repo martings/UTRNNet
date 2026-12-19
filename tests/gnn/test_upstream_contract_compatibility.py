@@ -12,6 +12,7 @@ from examples.make_fixture import make_fixture
 from scpolaseq_utrnet.config import load_config
 from scpolaseq_utrnet.pipeline import build_gene_graphs
 
+from utrnnet.cli import main as utrnnet_cli_main
 from utrnnet.contracts import (
     CORE_BUNDLE_FILES,
     SCHEMA_VERSION,
@@ -20,6 +21,8 @@ from utrnnet.contracts import (
     validate_utrnet_upstream_directory,
     verify_upstream_to_cell_state_compatibility,
 )
+from utrnnet.data import load_gene_cohort_graphs
+from utrnnet.graphs import from_utrnet_directory
 
 
 def _sha256_file(path: Path) -> str:
@@ -360,3 +363,212 @@ def test_external_pbmc1k_provider_compatibility_if_available():
     assert compat.experimental_report.node_counts["gene"] == 1
     assert compat.experimental_report.node_counts["pas"] == 26
     assert compat.experimental_report.node_counts["utr_isoform"] == 34
+
+
+def test_utrnet_graph_v0_1_rejects_unlisted_optional_files_and_false_metadata(tmp_path: Path):
+    from urllib.parse import quote
+
+    cfg = load_config(make_fixture(tmp_path))
+    gene_dir = build_gene_graphs(cfg)["directory"]
+    bundle_dir = gene_dir / "utrnet-graph-v0.1"
+    manifest = _export_utrnet_graph_bundle(gene_dir, bundle_dir)
+
+    # OS junk and __pycache__ must not break exact inventory checks
+    (bundle_dir / ".DS_Store").write_bytes(b"\x00\x01")
+    pycache_dir = bundle_dir / "__pycache__"
+    pycache_dir.mkdir()
+    (pycache_dir / "ignored.pyc").write_bytes(b"\x00")
+    assert validate_utrnet_upstream_directory(bundle_dir, raise_on_error=True, require_manifest=True).valid is True
+
+    # 1. Removing optional pas_sites.csv from manifest['files'] while it remains on disk must FAIL
+    assert (bundle_dir / "pas_sites.csv").is_file()
+    missing_opt = json.loads(json.dumps(manifest))
+    missing_opt["files"].pop("pas_sites.csv")
+    (bundle_dir / "graph_contract.json").write_text(json.dumps(missing_opt), encoding="utf-8")
+
+    rep_opt = validate_utrnet_upstream_directory(bundle_dir, raise_on_error=False, require_manifest=True)
+    assert rep_opt.valid is False
+    assert rep_opt.bundle_integrity == "invalid"
+    assert any("pas_sites.csv" in err and "missing from manifest" in err for err in rep_opt.errors)
+    # Still fails even when checksum hashing is disabled
+    with pytest.raises(ValueError, match="pas_sites.csv"):
+        validate_utrnet_upstream_directory(
+            bundle_dir,
+            raise_on_error=True,
+            require_manifest=True,
+            verify_checksums=False,
+        )
+    with pytest.raises(ValueError, match="pas_sites.csv"):
+        from_utrnet_directory(bundle_dir)
+
+    # Restore manifest, then add unlisted graphs/* and provenance.json on disk -> rejected
+    (bundle_dir / "graph_contract.json").write_text(json.dumps(manifest), encoding="utf-8")
+    extra_graph = bundle_dir / "graphs" / "unlisted.cyjs"
+    extra_graph.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="graphs/unlisted.cyjs"):
+        validate_utrnet_upstream_directory(bundle_dir, raise_on_error=True, require_manifest=True)
+    extra_graph.unlink()
+
+    extra_prov = bundle_dir / "provenance.json"
+    extra_prov.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="provenance.json"):
+        validate_utrnet_upstream_directory(bundle_dir, raise_on_error=True, require_manifest=True)
+    extra_prov.unlink()
+
+    # 2. Canonical <type>:<percent-encoded-id> entity lists and full relationship_counts pass when exact
+    profiles = pd.read_csv(bundle_dir / "apa_profiles.csv")
+    isoforms = pd.read_csv(bundle_dir / "utr_isoforms.csv")
+    reg_sites = pd.read_csv(bundle_dir / "regulatory_sites.csv")
+    abundance = pd.read_csv(bundle_dir / "regulator_abundance.csv")
+    scores = pd.read_csv(bundle_dir / "interaction_scores.csv")
+    cpa_edges_path = bundle_dir / "cpa_regulatory_edges.csv"
+    cpa_edges = pd.read_csv(cpa_edges_path) if cpa_edges_path.is_file() else pd.DataFrame()
+
+    exact_manifest = json.loads(json.dumps(manifest))
+    exact_manifest["entities"] = {
+        "population": [f"population:{quote(str(x), safe='')}" for x in sorted(profiles["celltype_corrected"].unique())],
+        "gene": [f"gene:{quote(str(x), safe='')}" for x in sorted(profiles["gene_id"].unique())],
+        "pas": [f"pas:{quote(str(x), safe='')}" for x in sorted(profiles["site_id"].unique())],
+        "utr_isoform": [f"utr_isoform:{quote(str(x), safe='')}" for x in sorted(isoforms["isoform_id"].unique())],
+        "regulatory_region": [
+            f"region:{quote(str(x), safe='')}" for x in sorted(scores["regulatory_site_id"].unique())
+        ],
+        "regulator": [f"regulator:{quote(str(x), safe='')}" for x in sorted(scores["regulator"].unique())],
+    }
+    exact_manifest["relationship_counts"] = {
+        "gene_has_pas": int(profiles[["gene_id", "site_id"]].drop_duplicates().shape[0]),
+        "pas_defines_isoform": int(isoforms[["site_id", "isoform_id"]].drop_duplicates().shape[0]),
+        "isoform_contains_site": int(scores[["isoform_id", "regulatory_site_id"]].drop_duplicates().shape[0]),
+        "region_candidate_binding": int(scores[["regulatory_site_id", "regulator"]].drop_duplicates().shape[0]),
+        "population_expresses_gene": int(profiles[["celltype_corrected", "gene_id"]].drop_duplicates().shape[0]),
+        "population_expresses_regulator": int(abundance[["population", "regulator"]].drop_duplicates().shape[0]),
+        "population_uses_pas": int(profiles[["celltype_corrected", "site_id"]].drop_duplicates().shape[0]),
+        "cpa_modulates_apa": int(len(cpa_edges)),
+        "candidate_binding": int(len(scores)),
+        "uses_isoform": int(len(profiles)),
+    }
+    (bundle_dir / "graph_contract.json").write_text(json.dumps(exact_manifest), encoding="utf-8")
+    assert validate_utrnet_upstream_directory(bundle_dir, raise_on_error=True, require_manifest=True).valid is True
+    assert validate_utrnet_upstream_directory(
+        bundle_dir, raise_on_error=True, require_manifest=True, verify_checksums=False
+    ).valid is True
+
+    # 3. Inflated relationship_counts fail
+    bad_rel = json.loads(json.dumps(exact_manifest))
+    bad_rel["relationship_counts"]["region_candidate_binding"] += 5
+    (bundle_dir / "graph_contract.json").write_text(json.dumps(bad_rel), encoding="utf-8")
+    with pytest.raises(ValueError, match="region_candidate_binding"):
+        validate_utrnet_upstream_directory(bundle_dir, raise_on_error=True, require_manifest=True)
+
+    bad_rel_legacy = json.loads(json.dumps(manifest))
+    bad_rel_legacy["relationship_counts"]["gene_has_PAS"] = 999
+    (bundle_dir / "graph_contract.json").write_text(json.dumps(bad_rel_legacy), encoding="utf-8")
+    with pytest.raises(ValueError, match="gene_has_PAS"):
+        from_utrnet_directory(bundle_dir)
+
+    # 4. Inflated integer entity count and mismatched canonical ID list fail
+    bad_ent_int = json.loads(json.dumps(manifest))
+    bad_ent_int["entities"]["pas"] += 1
+    (bundle_dir / "graph_contract.json").write_text(json.dumps(bad_ent_int), encoding="utf-8")
+    with pytest.raises(ValueError, match="entities\\['pas'\\]"):
+        validate_utrnet_upstream_directory(bundle_dir, raise_on_error=True, require_manifest=True)
+
+    bad_ent_list = json.loads(json.dumps(exact_manifest))
+    bad_ent_list["entities"]["population"].append("population:FAKE_POP")
+    (bundle_dir / "graph_contract.json").write_text(json.dumps(bad_ent_list), encoding="utf-8")
+    with pytest.raises(ValueError, match="entities\\['population'\\]"):
+        validate_utrnet_upstream_directory(bundle_dir, raise_on_error=True, require_manifest=True)
+
+    bad_ent_dup = json.loads(json.dumps(exact_manifest))
+    bad_ent_dup["entities"]["pas"] = [bad_ent_dup["entities"]["pas"][0], bad_ent_dup["entities"]["pas"][0]]
+    (bundle_dir / "graph_contract.json").write_text(json.dumps(bad_ent_dup), encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate canonical entity IDs"):
+        validate_utrnet_upstream_directory(bundle_dir, raise_on_error=True, require_manifest=True)
+
+
+def test_public_loaders_verify_manifest_before_reads_and_preserve_legacy_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    cohort_dir = tmp_path / "cohort"
+    cfg = load_config(make_fixture(tmp_path / "fixture"))
+    gene_dir = build_gene_graphs(cfg)["directory"]
+    target_gene = cohort_dir / gene_dir.name
+    shutil.copytree(gene_dir, target_gene)
+    bundle_dir = target_gene / "utrnet-graph-v0.1"
+    _export_utrnet_graph_bundle(target_gene, bundle_dir)
+
+    # 1. Valid parent dir loads strictly from verified bundle even when parent CSV is corrupt/drifted
+    parent_profiles = target_gene / "apa_profiles.csv"
+    parent_orig = parent_profiles.read_bytes()
+    parent_profiles.write_bytes(b"corrupted,not,valid\n")
+    g_verified = from_utrnet_directory(target_gene)
+    assert Path(g_verified.source_directory) == bundle_dir
+    assert g_verified["pas"].x.shape[0] == 2
+    parent_profiles.write_bytes(parent_orig)
+
+    # 2. Corrupting listed registry file rejects through from_utrnet_directory, cohort loader, and CLI convert
+    #    BEFORE reading any CSV file.
+    registry_path = bundle_dir / "apa_metric_registry.json"
+    _flip_single_byte(registry_path)
+
+    real_read_csv = pd.read_csv
+    csv_reads: list[str] = []
+
+    def _spy_read_csv(filepath_or_buffer, *args, **kwargs):
+        csv_reads.append(str(filepath_or_buffer))
+        return real_read_csv(filepath_or_buffer, *args, **kwargs)
+
+    monkeypatch.setattr(pd, "read_csv", _spy_read_csv)
+
+    with pytest.raises(ValueError, match="SHA-256 checksum mismatch"):
+        from_utrnet_directory(bundle_dir)
+    assert csv_reads == []
+
+    with pytest.raises(ValueError, match="SHA-256 checksum mismatch"):
+        from_utrnet_directory(target_gene)
+    assert csv_reads == []
+
+    with pytest.raises(ValueError, match="SHA-256 checksum mismatch"):
+        load_gene_cohort_graphs(cohort_dir)
+    assert csv_reads == []
+
+    out_pt = tmp_path / "should_not_exist.pt"
+    with pytest.raises(ValueError, match="SHA-256 checksum mismatch"):
+        utrnnet_cli_main(["convert", str(bundle_dir), "-o", str(out_pt)])
+    assert not out_pt.exists()
+    assert csv_reads == []
+
+    monkeypatch.setattr(pd, "read_csv", real_read_csv)
+
+    # 3. Pure bundle-only gene subdir (no parent CSVs) is still discovered by load_gene_cohort_graphs
+    pure_cohort = tmp_path / "pure_cohort"
+    pure_bundle_dir = pure_cohort / "ENSG_PURE" / "utrnet-graph-v0.1"
+    _export_utrnet_graph_bundle(target_gene, pure_bundle_dir)
+    pure_graphs = load_gene_cohort_graphs(pure_cohort, require_manifest=True)
+    assert len(pure_graphs) == 1
+    assert Path(pure_graphs[0].source_directory) == pure_bundle_dir
+
+    # 4. Legacy CSV-only directory (no graph_contract.json) still loads when require_manifest=False,
+    #    and fails loudly when require_manifest=True (adapter, cohort loader, and CLI).
+    legacy_cohort = tmp_path / "legacy_cohort"
+    legacy_gene = legacy_cohort / gene_dir.name
+    shutil.copytree(gene_dir, legacy_gene)
+    assert not (legacy_gene / "graph_contract.json").exists()
+    assert not (legacy_gene / "utrnet-graph-v0.1").exists()
+
+    g_legacy = from_utrnet_directory(legacy_gene)
+    assert g_legacy["pas"].x.shape[0] == 2
+    assert len(load_gene_cohort_graphs(legacy_cohort)) == 1
+    legacy_out_pt = tmp_path / "legacy_out.pt"
+    assert utrnnet_cli_main(["convert", str(legacy_gene), "-o", str(legacy_out_pt)]) == 0
+    assert legacy_out_pt.is_file()
+
+    with pytest.raises(ValueError, match="graph_contract.json"):
+        from_utrnet_directory(legacy_gene, require_manifest=True)
+    with pytest.raises(ValueError, match="graph_contract.json"):
+        load_gene_cohort_graphs(legacy_cohort, require_manifest=True)
+    strict_out_pt = tmp_path / "strict_should_not_exist.pt"
+    with pytest.raises(ValueError, match="graph_contract.json"):
+        utrnnet_cli_main(["convert", str(legacy_gene), "-o", str(strict_out_pt), "--require-manifest"])
+    assert not strict_out_pt.exists()
